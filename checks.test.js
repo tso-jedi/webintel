@@ -2,6 +2,8 @@
 // Unit tests for checks.js plus an end-to-end replay of the Inspire 2 Shine scan
 // (the case that exposed the v2 gaps) with the website and Claude mocked.
 process.env.NODE_ENV = "test";
+process.env.HUNTER_API_KEY = "test-hunter";
+process.env.NEGATIVE_DB_JSON = JSON.stringify([{ name: "Declined Travel Holdings LLC", aliases: ["FlyCheapDesk"], domains: ["flycheapdesk.example"], principals: [], reason: "excessive chargebacks at prior acquirer", date: "2026-09" }]);
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -9,8 +11,11 @@ import {
   buildNeedles, splitCitations, filterFlags, deterministicMismatches, mergeMismatches,
   evaluateGates, applyGuards, computeConfidence, mergeEntity, entityMismatches, stateToJurisdiction,
   primaryMccs, candidateMccs, isServiceProvider, cleanScreening, parseWhoisField, parseRegistrar,
+  ageInfo, buildAges, checkAgeClaim, scrubAgeClaims, scrubAgeProse, ageObservations, socialToText, hunterSocial, socialFromLinks, mergeSocial,
+  policyCandidates, judgePolicyPage, fillPolicyFromSections, extractLinks, phoneSelling, tollFreeNumbers, matchAgentAddress,
+  cleanRelatedBrands, splitReserveConditions, similarwebReason, rankTier, parseNegativeDb, matchNegativeDb,
 } from "./checks.js";
-import { detectPacks, buildVerticalRequirements, checkProhibited, isStartupFile } from "./verticals.js";
+import { detectPacks, buildVerticalRequirements, checkProhibited, isStartupFile, settleTravelMcc, evaluateCorepayRules } from "./verticals.js";
 
 const pad = (s) => s + " " + "Lorem ipsum dolor sit amet consectetur. ".repeat(60);
 
@@ -128,7 +133,7 @@ test("guards: replay of the v2 Inspire 2 Shine verdict", () => {
   assert.deepEqual(gates.map((g) => g.code), ["SITE_NOT_LIVE", "DECLARED_VS_OBSERVED"]);
 
   const verticals = buildVerticalRequirements(detectPacks({ signals: {}, primaryMccs: ["5094"], application }));
-  assert.deepEqual(verticals.map((v) => v.id), ["travel"], "declared travel membership selects the travel pack");
+  assert.deepEqual(verticals.map((v) => v.id), ["travel_club"], "declared travel membership selects the travel club pack");
 
   const g = applyGuards({ synth: v2Synth, gates, mismatches, signals: {}, application, verticals });
   assert.equal(g.boardability.verdict, "HOLD");
@@ -271,7 +276,7 @@ test("peptide and travel packs match their own verticals", () => {
   assert.match(p.items.join(" "), /SSB bank account/);
 
   const trav = detectPacks({ signals: {}, primaryMccs: ["5962"], application: normalizeApplication({ declared_vertical: "Travel membership" }) });
-  const t = buildVerticalRequirements(trav).find((x) => x.id === "travel");
+  const t = buildVerticalRequirements(trav).find((x) => x.id === "travel_club");
   assert.match(t.items.join(" "), /Seller of Travel/);
   assert.match(t.source, /^Drafted/, "travel pack is not from a ratified Corepay doc and says so");
 });
@@ -289,7 +294,9 @@ test("a guideline reserve replaces a reserve figure the model invented", () => {
     gates: [], mismatches: [], signals: {}, verticals,
   });
   assert.ok(!g.boardability.conditions.some((c) => /10%/.test(c)), "the 10% figure must not sit under a 20% guideline");
-  assert.ok(g.boardability.conditions.some((c) => /\$15,000/.test(c)), "a volume cap is not a reserve and stays");
+  assert.ok(!g.boardability.conditions.some((c) => /\$15,000/.test(c)), "v3.2: a model cap is not a condition either");
+  assert.equal(g.boardability.draft_suggestions.length, 2, "both model figures are kept, as drafts");
+  assert.ok(g.boardability.draft_suggestions.every((d) => d.startsWith("DRAFT")));
   assert.ok(g.boardability.conditions.some((c) => /20% rolling reserve/.test(c)));
 });
 
@@ -377,7 +384,7 @@ test("e2e: /api/enrich returns HOLD for the Inspire 2 Shine file", async () => {
     assert.equal(rep.site_check.status, "maintenance");
     assert.equal(rep.boardability.verdict, "HOLD");
     assert.equal(rep.payment_risk.classification, "High");
-    assert.deepEqual(rep.vertical_requirements.map((v) => v.id), ["travel"]);
+    assert.deepEqual(rep.vertical_requirements.map((v) => v.id), ["travel_club"]);
     assert.ok(rep.vertical_requirements[0].items.some((i) => /Seller of Travel/.test(i)));
     assert.ok(Array.isArray(rep.risk_observations));
     assert.ok(rep.corepay_fit.score <= 40);
@@ -391,6 +398,337 @@ test("e2e: /api/enrich returns HOLD for the Inspire 2 Shine file", async () => {
     assert.notEqual(rep.confidence, "high");
     assert.ok(rep.gates.some((g) => g.code === "SITE_NOT_LIVE"));
     console.log("\n--- routing note ---\n" + rep.boardability.routing_note + "\n--- confidence ---\n" + JSON.stringify(rep.confidence_detail));
+  } finally {
+    server.close();
+    globalThis.fetch = realFetch;
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// v3.2 — every one of these was produced by the travelagentforyou.com scan
+// ---------------------------------------------------------------------------
+const NOW = Date.parse("2026-11-30T12:00:00Z");
+
+test("ages are computed from the dates; June 2025 is not 'under 6 months' in Nov 2026", () => {
+  const a = ageInfo("2025-06-10T00:00:00Z", NOW);
+  assert.equal(a.months, 17);
+  assert.equal(a.label, "1y 5mo");
+  assert.equal(a.under_6_months, false);
+  assert.equal(ageInfo("2026-08-15", NOW).under_6_months, true);
+  assert.equal(ageInfo("2026-05-31", NOW).months, 5, "one day short of six months is still under");
+  assert.equal(ageInfo("2026-05-30", NOW).under_6_months, false, "exactly six months is not under");
+  assert.equal(ageInfo("not a date", NOW), null);
+  assert.equal(ageInfo("2027-01-01", NOW), null, "a future date gives no age");
+
+  const ages = buildAges({ domainCreated: "2025-06-10", entityFormation: "2025-06-02", now: NOW });
+  assert.equal(checkAgeClaim("Entity and domain are both fewer than 6 months old; no operating history", ages), "false");
+  assert.equal(checkAgeClaim("Domain is less than 2 years old", ages), "true");
+  assert.equal(checkAgeClaim("Fewer than 6 months of processing history", ages), null, "processing history is not an age claim");
+  assert.equal(checkAgeClaim("Monthly cap for under 3 months, then review", ages), null);
+  assert.equal(checkAgeClaim("Entity is under 6 months old", buildAges({ domainCreated: "2025-06-10", now: NOW })), "unverifiable");
+  const { kept, removed } = scrubAgeClaims(["Domain under 6 months old", { claim: "New entity, less than 6 months since formation" }, "Phone-led sales"], ages);
+  assert.equal(removed.length, 2);
+  assert.deepEqual(kept, ["Phone-led sales"]);
+  assert.equal(scrubAgeProse("Travel agency. The domain is under 6 months old. Sells by phone.", ages).text, "Travel agency. Sells by phone.");
+  assert.equal(ageObservations(ages).length, 0, "nothing to flag at 17 months");
+  assert.equal(ageObservations(buildAges({ domainCreated: "2026-09-01", now: NOW })).length, 1, "flagged only when true");
+});
+
+test("social profiles never render as [object Object]", () => {
+  const hs = hunterSocial({ twitter: { handle: "travelagent4u", followers: 12 }, facebook: { handle: "travelagentforyou" }, linkedin: { handle: null }, instagram: "ta4u", youtube: null });
+  assert.deepEqual(hs, ["Twitter/X: @travelagent4u", "Facebook: @travelagentforyou", "Instagram: @ta4u"]);
+  assert.equal(socialToText({ platform: "TikTok", url: "https://www.tiktok.com/@ta4u" }), "TikTok: https://www.tiktok.com/@ta4u");
+  assert.equal(socialToText("[object Object]"), null);
+  assert.equal(socialToText({}), null);
+  const links = extractLinks('<a href="https://www.facebook.com/travelagentforyou/">fb</a><a href="https://www.facebook.com/sharer/sharer.php?u=x">share</a><a href="https://www.linkedin.com/company/ta4u">in</a><a href="https://twitter.com/intent/tweet">t</a>', "https://x.com/");
+  assert.deepEqual(socialFromLinks(links), ["Facebook: @travelagentforyou", "LinkedIn: https://www.linkedin.com/company/ta4u"]);
+  const merged = mergeSocial(hs, socialFromLinks(links), [{ handle: {} }]);
+  assert.ok(!merged.some((x) => /object/i.test(x)));
+  assert.equal(merged.filter((x) => /travelagentforyou/.test(x)).length, 1, "the same profile from two sources is listed once");
+});
+
+test("a policy is found only when its page loads", () => {
+  const body = (t) => `<title>${t}</title><p>${t}. ` + "These terms govern your booking, refunds and cancellation of services. ".repeat(12) + "</p>";
+  const links = extractLinks('<main><a href="/deals">Deals</a></main><footer><a href="/legal/terms">Terms &amp; Conditions</a><a href="/privacy-policy">Privacy</a></footer>', "https://ta.example/");
+  const c = policyCandidates(links, "https://ta.example/");
+  assert.equal(c.terms[0].via, "link", "footer links are candidates");
+  assert.equal(c.terms[0].url, "https://ta.example/legal/terms");
+  assert.ok(c.refund.every((x) => x.via === "path") && c.refund.some((x) => x.url === "https://ta.example/refund-policy"), "no link, so the usual paths are tried");
+  assert.ok(c.faq.some((x) => x.url === "https://ta.example/faq") && c.cancellation.some((x) => x.url === "https://ta.example/cancellation"));
+
+  const j = (o) => judgePolicyPage({ key: "terms", via: "link", requestedUrl: "https://ta.example/legal/terms", homeText: "Home page text", ...o });
+  assert.equal(j({ page: { httpStatus: 200, finalUrl: "https://ta.example/legal/terms", html: body("Terms and Conditions") } }).found, true);
+  assert.equal(j({ page: { httpStatus: 404, finalUrl: "https://ta.example/legal/terms", html: "nope" } }).found, false, "a link that 404s is not a policy");
+  assert.equal(j({ page: { error: "timeout" } }).state, "not_loaded");
+  assert.equal(j({ page: { httpStatus: 200, finalUrl: "https://ta.example/", html: body("Welcome") } }).reason, "redirects to the homepage");
+  assert.equal(j({ page: { httpStatus: 200, finalUrl: "https://ta.example/legal/terms", html: "<title>Page not found</title>" + body("Oops") } }).found, false, "soft 404");
+  assert.equal(j({ page: { httpStatus: 200, finalUrl: "https://ta.example/legal/terms", html: "<div id=root></div>" } }).state, "check_manually", "a linked page with no readable text is not called missing");
+  const guessed = judgePolicyPage({ key: "privacy", via: "path", requestedUrl: "https://ta.example/privacy", page: { httpStatus: 200, finalUrl: "https://ta.example/privacy", html: "<title>Deals</title><p>" + "Cheap flights to Miami and Cancun today. ".repeat(20) + "</p>" } });
+  assert.equal(guessed.found, false, "a catch-all route that answers 200 is not a privacy policy");
+
+  const filled = fillPolicyFromSections({ terms: { found: true, url: "https://ta.example/legal/terms", http_status: 200 }, cancellation: { found: false, state: "not_loaded" } }, { terms: "Cancellation: you may cancel your booking within 24 hours." });
+  assert.equal(filled.cancellation.found, true);
+  assert.equal(filled.cancellation.via, "section");
+});
+
+test("travel agency (4722) vs travel club (5962)", () => {
+  const agencySite = scanSignals(["Travel Agent For You — cheap airline tickets, flight deals and vacation packages. Hotels and cruises. Call us now toll-free 1-888-555-0142, speak with an agent 24/7."]);
+  const agency = detectPacks({ signals: agencySite, primaryMccs: ["4722"], application: null, businessModelText: "Online travel agency selling airline tickets" });
+  assert.deepEqual(agency.map((p) => p.id), ["travel_agency"]);
+  const items = buildVerticalRequirements(agency)[0].items.join(" | ");
+  for (const re of [/IATA or ARC/, /consolidator/, /California, Florida, Washington, Hawaii and Iowa/, /Time between booking and travel/, /Phone versus online/, /Service-fee disclosure/]) assert.match(items, re);
+
+  // A 5962 guess with no membership or club wording does not pull in the club pack
+  const guess5962 = detectPacks({ signals: agencySite, primaryMccs: ["5962"], application: null, businessModelText: "Online travel agency" });
+  assert.deepEqual(guess5962.map((p) => p.id), ["travel_agency"]);
+  const pr = { mcc_guess: "5962 — Direct marketing travel", mcc_candidates: [{ mcc: "4722", description: "Travel agencies" }] };
+  assert.match(settleTravelMcc(pr, { signals: agencySite, application: null, text: "Online travel agency" }), /5962 → 4722/);
+  assert.equal(pr.mcc_guess, "4722");
+  assert.deepEqual(pr.mcc_candidates.map((c) => c.mcc), ["5962"]);
+
+  const clubSite = scanSignals(["Join our travel club. Members-only rates on hotels, resorts and cruises. Membership fee billed monthly."]);
+  const club = detectPacks({ signals: clubSite, primaryMccs: ["5962"], application: null, businessModelText: "" });
+  assert.deepEqual(club.filter((p) => p.kind === "primary").map((p) => p.id), ["travel_club"], "club wording selects the club pack and the agency pack steps aside");
+  const pr2 = { mcc_guess: "5962" };
+  assert.equal(settleTravelMcc(pr2, { signals: clubSite }), null);
+  assert.equal(pr2.mcc_guess, "5962");
+  assert.equal(settleTravelMcc({ mcc_guess: "5962" }, { signals: {}, application: { current_mcc: "5962" } }), null, "a declared MCC is never overridden");
+});
+
+test("reserve and cap come from the guideline; model figures become drafts", () => {
+  const { kept, drafts } = splitReserveConditions(["10% rolling reserve for 6 months", "Monthly volume cap of $25,000", "Provide IATA number", "T+7 settlement"]);
+  assert.deepEqual(kept, ["Provide IATA number"]);
+  assert.equal(drafts.length, 3);
+  const verticals = buildVerticalRequirements(detectPacks({ signals: {}, primaryMccs: ["4722"], application: null, businessModelText: "travel agency" }));
+  const g = applyGuards({ synth: { boardability: { verdict: "CONDITIONAL", conditions: ["10% rolling reserve for 6 months", "Provide IATA number"], routing_note: "MERCHANT: x\nRESERVE: 10% rolling" }, payment_risk: { classification: "Medium", mcc_guess: "4722" } }, gates: [], mismatches: [], signals: {}, verticals });
+  assert.ok(!g.boardability.conditions.some((c) => /10%/.test(c)));
+  assert.ok(g.boardability.conditions.some((c) => c.startsWith("DRAFT (Travel agency")), "a drafted pack's terms are labelled draft, not required");
+  assert.match(g.boardability.draft_suggestions[0], /^DRAFT — model suggestion.*10% rolling/);
+  assert.equal(g.boardability.reserve_terms[0].ratified, false);
+  assert.match(g.boardability.routing_note, /\[DRAFT — model\] RESERVE: 10% rolling/);
+  const none = applyGuards({ synth: { boardability: { verdict: "CONDITIONAL", conditions: ["5% reserve"] } }, gates: [], mismatches: [], signals: {} });
+  assert.ok(none.boardability.conditions.some((c) => /no vertical guideline matched/.test(c)));
+});
+
+test("new flags: phone-led selling, registered-agent addresses, sister brands, volume vs no traffic", () => {
+  const sig = scanSignals(["Call us now! Toll-free 1 (888) 555-0142. Speak with an agent."]);
+  assert.equal(phoneSelling(sig).phone_led, true);
+  assert.deepEqual(tollFreeNumbers(["Toll-free 1 (888) 555-0142 or 888.555.0142; office 307-555-0100"]), ["1-888-555-0142"]);
+  assert.equal(phoneSelling(scanSignals(["Contact us by email. Support 24/7."])).phone_led, false);
+
+  assert.equal(matchAgentAddress("30 North Gould Street, Suite R, Sheridan, WY 82801")[0].address, "30 N Gould St, Sheridan WY");
+  assert.equal(matchAgentAddress("1309 Coffeen Avenue STE 1200 Sheridan Wyoming").length, 1);
+  assert.equal(matchAgentAddress("8 The Green, Ste A, Dover, DE 19901").length, 1);
+  assert.equal(matchAgentAddress("130 N Gould St, Sheridan WY").length, 0, "a different street number is not a match");
+  assert.equal(matchAgentAddress("30 N Gould St, Springfield IL").length, 0, "same street in another city is not a match");
+
+  const brands = cleanRelatedBrands([
+    { name: "FlyCheapDesk", domain: "https://flycheapdesk.example/", link_basis: "same_phone", evidence: "same toll-free number", url: "https://search.example/a" },
+    { name: "Self", domain: "ta.example", link_basis: "same_owner" },
+    { name: "Northwest Registered Agent LLC", link_basis: "same_address" },
+    { name: "Guess Co", domain: "guess.example", link_basis: "same_owner", url: "https://invented.example" },
+  ], { citations: [{ url: "https://search.example/a" }], siteLinks: [], domain: "ta.example" });
+  assert.deepEqual(brands.map((b) => [b.domain, b.verified]), [["flycheapdesk.example", true], ["guess.example", false]]);
+
+  const application = normalizeApplication({ monthly_volume: 400000 });
+  const unranked = deterministicMismatches({ application, site: { status: "live" }, signals: sig, trafficVisits: null, traffic: { rank: null, unranked: true, similarweb_reason: "no SimilarWeb API key on the backend (SIMILARWEB_API_KEY not set)" } });
+  const mm = unranked.find((x) => x.field === "volume_vs_no_traffic");
+  assert.ok(mm && /Tranco top 1M/.test(mm.observed) && /MOTO/.test(mm.note) && /SIMILARWEB_API_KEY/.test(mm.note));
+  assert.ok(!deterministicMismatches({ application, site: { status: "live" }, signals: {}, trafficVisits: null, traffic: { rank: 84211 } }).some((x) => x.field === "volume_vs_no_traffic"), "a rank is traffic data");
+});
+
+test("traffic: SimilarWeb reasons and rank tiers", () => {
+  assert.match(similarwebReason({ hasKey: false, errors: [] }), /not set/);
+  assert.match(similarwebReason({ hasKey: true, errors: ["visits: 403 Forbidden"] }), /401\/403/);
+  assert.match(similarwebReason({ hasKey: true, errors: ["visits: 404 Not Found"] }), /no data for this domain/);
+  assert.match(similarwebReason({ hasKey: true, errors: [] }), /no visit figures/);
+  assert.equal(similarwebReason({ hasKey: true, errors: [], gotVisits: true }), null);
+  assert.match(rankTier(84211), /top 100K/);
+  assert.match(rankTier(null, true), /outside the top 1M/);
+  assert.equal(rankTier(null, false), "unknown");
+  const c = computeConfidence({ synthOk: true, site: { status: "live" }, trafficVisits: null, trafficRank: 84211, entity: { verified: true }, application: { legal_name: "X" }, relevantSources: 5, principalsScreened: true, mismatches: [], negativeDbConfigured: true });
+  assert.ok(!c.reasons.some((r) => /traffic/i.test(r)), "a free rank counts as traffic data");
+});
+
+test("Corepay rules", () => {
+  const run = (o) => Object.fromEntries(evaluateCorepayRules({ negative: { configured: true, entries: 3, hits: [] }, ...o }).map((r) => [r.id, r]));
+  const app = (o) => normalizeApplication({ legal_name: "X LLC", entity_state: "WY", ...o });
+
+  assert.equal(run({ application: app({ monthly_volume: 30000 }) }).min_volume.status, "fail");
+  assert.equal(run({ application: app({ monthly_volume: 50000 }) }).min_volume.status, "pass");
+  assert.equal(run({ application: null }).min_volume.status, "unknown", "missing data is asked for, never passed");
+
+  const pep = (o) => run({ application: app(o), packIds: ["peptides"] }).ruo_peptides;
+  assert.equal(pep({ monthly_volume: 300000, processing_history_months: 8 }).status, "pass");
+  assert.equal(pep({ monthly_volume: 200000, processing_history_months: 8 }).status, "fail");
+  assert.equal(pep({ monthly_volume: 300000, processing_history_months: 4 }).status, "fail");
+  assert.equal(pep({ monthly_volume: 300000, previously_accepted_cards: "no" }).status, "fail");
+  assert.equal(pep({ monthly_volume: 300000 }).status, "unknown");
+  assert.equal(run({ application: app({ monthly_volume: 300000 }) }).ruo_peptides, undefined, "only on peptide files");
+
+  const adult = (o) => run({ application: app({ monthly_volume: 80000, ...o }), packIds: ["adult"] }).adult_history;
+  assert.equal(adult({ processing_history_months: 2 }).status, "fail");
+  assert.equal(adult({ processing_history_months: 3 }).status, "pass");
+  assert.equal(adult({ previously_accepted_cards: "yes" }).status, "unknown", "history claimed but months not stated");
+
+  assert.equal(run({ application: normalizeApplication({ legal_name: "X Ltd", country: "Hong Kong" }) }).no_hk.status, "fail");
+  assert.equal(run({ application: normalizeApplication({ legal_name: "X Ltd", entity_state: "HK" }) }).no_hk.status, "fail");
+  assert.equal(run({ application: null, entity: { jurisdiction: "hk" } }).no_hk.status, "fail");
+  assert.equal(run({ application: app({}), hqText: "Kowloon, Hong Kong" }).no_hk.status, "review");
+  assert.equal(run({ application: app({}) }).no_hk.status, "pass");
+  assert.equal(run({ application: null }).no_hk.status, "unknown");
+
+  assert.equal(run({ application: app({}), agentAddresses: [{ address: "30 N Gould St, Sheridan WY" }] }).nominee_director.status, "review");
+  assert.equal(run({ application: app({}) }).nominee_director.status, "pass");
+  assert.equal(run({ application: normalizeApplication({ legal_name: "X Ltd", country: "Cyprus" }) }).nominee_director, undefined, "US acquiring only");
+
+  assert.equal(run({ application: app({}), negative: { configured: false } }).negative_db.status, "not_run");
+  const hit = run({ application: app({}), negative: { configured: true, entries: 3, hits: [{ name: "Old Co", matched_on: "domain x.com", reason: "fraud", date: "2026-09" }] } }).negative_db;
+  assert.equal(hit.status, "fail");
+
+  const rules = evaluateCorepayRules({ application: app({ monthly_volume: 30000 }), negative: { configured: false } });
+  const gates = evaluateGates({ application: null, site: { status: "live" }, mismatches: [], entity: {}, synthOk: true, rules });
+  assert.deepEqual(gates.map((g) => [g.code, g.level]), [["COREPAY_RULE_MIN_VOLUME", "blocking"]]);
+  const g = applyGuards({ synth: { boardability: { verdict: "PRE-CHECK PASS" }, corepay_fit: { score: 80 } }, gates, mismatches: [], signals: {}, rules });
+  assert.equal(g.boardability.verdict, "HOLD");
+  assert.ok(g.corepay_fit.score <= 40);
+  assert.ok(g.boardability.conditions.some((c) => /REQUIRED \(Corepay rule\): negative database not connected/.test(c)));
+});
+
+test("negative database: JSON or CSV, matched on domain, name, brand or principal", () => {
+  const csv = 'Merchant,Brands,Website,Principals,Reason,Date declined\r\n"Declined Travel Holdings, LLC",FlyCheapDesk; SkyDesk,https://www.flycheapdesk.example/,Jane Roe,"chargebacks, prior acquirer",2026-09\r\n';
+  const db = parseNegativeDb(csv);
+  assert.equal(db.length, 1);
+  assert.deepEqual(db[0].domains, ["flycheapdesk.example"]);
+  assert.deepEqual(db[0].aliases, ["FlyCheapDesk", "SkyDesk"]);
+  assert.equal(matchNegativeDb(db, { domain: "flycheapdesk.example" })[0].matched_on, "domain flycheapdesk.example");
+  assert.equal(matchNegativeDb(db, { domain: "other.example", application: { legal_name: "Declined Travel Holdings LLC" } }).length, 1);
+  assert.equal(matchNegativeDb(db, { domain: "skydesk.com" })[0].matched_on, "brand name matches the domain");
+  assert.equal(matchNegativeDb(db, { domain: "other.example", application: { principals: ["Jane Roe"] } }).length, 1);
+  assert.equal(matchNegativeDb(db, { domain: "other.example", relatedBrands: [{ name: "x", domain: "flycheapdesk.example" }] }).length, 1, "a sister brand that was declined is a hit");
+  assert.equal(matchNegativeDb(db, { domain: "clean.example", application: { legal_name: "Clean Co" } }).length, 0);
+  assert.equal(parseNegativeDb('[{"name":"A Ltd","domains":["a.com"]}]').length, 1);
+});
+
+// ---- end-to-end: the travelagentforyou.com scan, replayed -------------------------------
+test("e2e: travelagentforyou.com replay", async () => {
+  process.env.ANTHROPIC_API_KEY = "test-key";
+  const realFetch = globalThis.fetch;
+  const filler = "We book flights, hotels, cruises and vacation packages for travellers across the United States. ".repeat(25);
+  const home = `<title>Travel Agent For You | Cheap airline tickets</title><main><h1>Call us now — toll-free 1-888-555-0142</h1><p>Speak with an agent 24/7 for unpublished fares. ${filler}</p></main>
+    <footer><a href="/terms-conditions">Terms &amp; Conditions</a><a href="/privacy-policy">Privacy Policy</a><a href="https://www.facebook.com/travelagentforyou">Facebook</a>
+    <p>© 2026 Sheridan Travel Group LLC, 30 N Gould St Ste R, Sheridan, WY 82801</p></footer>`;
+  const page = (t, extra = "") => `<title>${t}</title><h1>${t}</h1><p>${extra} ${filler}</p>`;
+  const html = (b, status = 200) => new Response(b, { status, headers: { "content-type": "text/html" } });
+  const claudeJson = {
+    business_model: { type: "Online travel agency selling airline tickets by phone", monetization: "Service fees on bookings", products: ["Flights", "Packages"] },
+    payment_risk: { classification: "High", mcc_guess: "5962", mcc_candidates: [{ mcc: "4722", description: "Travel agencies", when: "agency model" }], vertical_flags: ["Domain under 6 months old"], chargeback_risk: "High", rationale: "Phone-sold travel. The domain is less than 6 months old." },
+    corepay_fit: { score: 70, verdict: "CONDITIONAL", reasons: [], watchouts: ["New entity, under 6 months since formation"] },
+    boardability: { verdict: "CONDITIONAL", rationale: "", conditions: ["10% rolling reserve for 180 days", "Monthly cap $50,000 for 90 days", "Provide Seller of Travel registrations"], routing_note: "MERCHANT: Travel Agent For You\nRESERVE: 10% rolling" },
+    outreach: { angle: "", possible_contacts: [] },
+    adverse_media: { flags: [{ subject: "travelagentforyou.com", match_basis: "domain", kind: "structural_risk", claim: "Entity and domain are both fewer than 6 months old", severity: "medium", url: "" }], summary: "No third-party adverse record found.", regulatory: "" },
+    entity_verification: { found: true, legal_name: "Sheridan Travel Group LLC", registry_id: "", jurisdiction: "us_wy", status: "Active", formation_date: "2025-06-02", officers: ["Registered Agents Inc"], registered_address: "30 N Gould St Ste R, Sheridan, WY 82801", registered_address_type: "unknown", source_url: "https://wyobiz.example/sheridan-travel-group" },
+    related_brands: [{ name: "FlyCheapDesk", domain: "flycheapdesk.example", link_basis: "same_phone", evidence: "Same toll-free number 1-888-555-0142", url: "https://search.example/flycheapdesk" }],
+    nominee_signals: [],
+    principal_screening: [],
+    consistency_check: { summary: "", mismatches: [] },
+    company_fill: { summary: "Phone-led online travel agency.", industry: "Travel", founded: "2025", app_presence: "", hq: "Sheridan, WY", business_address: "" },
+  };
+  const searchResults = [
+    { url: "https://wyobiz.example/sheridan-travel-group", title: "Sheridan Travel Group LLC — Wyoming filing" },
+    { url: "https://search.example/flycheapdesk", title: "FlyCheapDesk contact 1-888-555-0142" },
+  ];
+  const fetched = [];
+  globalThis.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.startsWith("http://127.0.0.1")) return realFetch(url, opts);
+    fetched.push(u);
+    if (u.startsWith("https://rdap.org/domain/travelagentforyou.com")) return new Response(JSON.stringify({ events: [{ eventAction: "registration", eventDate: "2025-06-10T08:00:00Z" }] }), { status: 200 });
+    if (u.startsWith("https://tranco-list.eu/api/ranks/domain/travelagentforyou.com")) return new Response(JSON.stringify({ ranks: [] }), { status: 200 });
+    if (u.startsWith("https://api.hunter.io/v2/companies/find")) return new Response(JSON.stringify({ data: { name: "Travel Agent For You", twitter: { handle: "travelagent4u" }, facebook: { handle: "travelagentforyou" }, linkedin: { handle: null } } }), { status: 200 });
+    if (u.startsWith("https://api.hunter.io")) return new Response(JSON.stringify({ data: { emails: [] } }), { status: 200 });
+    if (u.startsWith("https://api.anthropic.com")) {
+      const sent = JSON.parse(opts.body).messages[0].content;
+      assert.match(sent, /"under_6_months": false/, "the model is given the computed ages");
+      return new Response(JSON.stringify({ content: [{ type: "web_search_tool_result", content: searchResults }, { type: "text", text: JSON.stringify(claudeJson) }] }), { status: 200 });
+    }
+    if (u.startsWith("https://travelagentforyou.com")) {
+      const path = new URL(u).pathname;
+      if (path === "/") return html(home);
+      if (path === "/terms-conditions") return html(page("Terms and Conditions", "Cancellation: you may cancel a booking within 24 hours. Our service fee is non-refundable."));
+      if (path === "/privacy-policy") return html("<title>Page not found</title>Not found", 404); // linked in the footer, but dead
+      if (path === "/refund-policy") return html(page("Refund Policy", "Refunds follow the airline fare rules."));
+      return html("<title>Page not found</title>Not found", 404);
+    }
+    throw new Error("network disabled in test");
+  };
+  const { default: app } = await import("./server.js");
+  const server = app.listen(0);
+  try {
+    const r = await realFetch(`http://127.0.0.1:${server.address().port}/api/enrich`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: "travelagentforyou.com | volume: 400000 | entity: Sheridan Travel Group LLC | state: WY", region: "US" }),
+    });
+    const rep = await r.json();
+    assert.equal(r.status, 200, JSON.stringify(rep));
+    const all = JSON.stringify(rep);
+
+    // 1. policies
+    const pd = rep.site_check.policy_detail;
+    assert.equal(pd.terms.found, true);
+    assert.equal(pd.terms.via, "link");
+    assert.equal(pd.privacy.found, false, "linked in the footer but the page does not load");
+    assert.equal(rep.site_check.policies.privacy, null);
+    assert.equal(pd.refund.found, true);
+    assert.equal(pd.refund.via, "path", "found at /refund-policy without a homepage link");
+    assert.equal(pd.cancellation.via, "section");
+    assert.equal(pd.faq.found, false);
+    assert.ok(fetched.includes("https://travelagentforyou.com/faq") && fetched.includes("https://travelagentforyou.com/privacy"));
+
+    // 2. ages
+    assert.equal(rep.ages.domain.date, "2025-06-10");
+    assert.equal(rep.ages.domain.under_6_months, false);
+    assert.equal(rep.ages.entity.under_6_months, false);
+    assert.ok(!/(under|less than|fewer than) 6 months/i.test(all.replace(/"under_6_months"/g, "")), "no false age claim survives anywhere in the report");
+    assert.ok(rep.guard_adjustments.some((a) => /false age claim/.test(a)));
+    assert.match(rep.infrastructure.domain_age, /registered 2025-06-10/);
+
+    // 3. social
+    assert.ok(!all.includes("[object Object]"));
+    assert.deepEqual(rep.digital_presence.social, ["Twitter/X: @travelagent4u", "Facebook: @travelagentforyou"]);
+
+    // 4. packs + MCC
+    assert.deepEqual(rep.vertical_requirements.map((v) => v.id), ["travel_agency"]);
+    assert.equal(rep.payment_risk.mcc_guess, "4722");
+    assert.ok(!rep.payment_risk.scheme_registration.length, "no 5962 registration line for an agency");
+
+    // 5. reserve
+    assert.ok(!rep.boardability.conditions.some((c) => /10%|\$50,000 for 90/.test(c)));
+    assert.equal(rep.boardability.draft_suggestions.length, 2);
+    assert.ok(rep.boardability.conditions.some((c) => /Seller of Travel/.test(c)), "non-reserve model conditions stay");
+
+    // 6. flags
+    const obs = rep.risk_observations.map((o) => o.claim).join(" | ");
+    assert.match(obs, /Phone-led selling/);
+    assert.match(obs, /30 N Gould St, Sheridan WY is a known registered-agent/);
+    assert.match(obs, /1 sister brand linked by owner, address or phone/);
+    assert.equal(rep.entity_verification.registered_address_type, "registered_agent");
+    assert.ok(rep.consistency.mismatches.some((m) => m.field === "volume_vs_no_traffic"));
+    assert.deepEqual(rep.site_check.phone.toll_free_numbers, ["1-888-555-0142"]);
+
+    // 7. Corepay rules
+    const rules = Object.fromEntries(rep.corepay_rules.map((x) => [x.id, x.status]));
+    assert.deepEqual(rules, { min_volume: "pass", no_hk: "pass", nominee_director: "review", negative_db: "fail" });
+    assert.ok(rep.gates.some((g) => g.code === "COREPAY_RULE_NEGATIVE_DB" && g.level === "blocking"), "the sister brand is in the negative database");
+    assert.equal(rep.boardability.verdict, "HOLD");
+
+    // 8. traffic
+    assert.match(rep.web_intel.similarweb_status, /SIMILARWEB_API_KEY not set/);
+    assert.equal(rep.web_intel.unranked, true);
+    assert.match(rep.web_intel.traffic_tier, /outside the top 1M/);
+    assert.equal(rep._meta.version, "3.2.0");
+    console.log("\n--- travelagentforyou conditions ---\n" + rep.boardability.conditions.join("\n") + "\n--- drafts ---\n" + rep.boardability.draft_suggestions.join("\n") + "\n--- observations ---\n" + rep.risk_observations.map((o) => o.claim).join("\n"));
   } finally {
     server.close();
     globalThis.fetch = realFetch;

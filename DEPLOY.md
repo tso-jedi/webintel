@@ -79,3 +79,29 @@ Edit `verticals.js` and commit. Each pack has `floor`, `reserve` and `items`, wi
 line of either "Corepay guideline" or "Drafted — confirm with Underwriting" that the report
 shows beside the pack name. Run `npm test` before pushing if you have Node locally; otherwise
 upload and watch the Render deploy log.
+
+## Updating to v3.2
+
+1. In the GitHub repo (`tso-jedi/webintel`), **Add file → Upload files** and upload all nine:
+   `server.js`, `checks.js`, `verticals.js`, `checks.test.js`, `package.json`, `render.yaml`,
+   `README.md`, `DEPLOY.md`, `merchant-intel.html`. Add `.gitignore` too if you can (it keeps a local
+   `negative-db.json` out of the public repo). Commit to `main`. No new files are required to start.
+2. Render auto-deploys. `…/api/health` should report `"version":"3.2.0"`, plus two new lines:
+   `traffic_fallback` and `negative_db`.
+3. Replace your local `merchant-intel.html` with the new one (and republish the shared artifact copy).
+4. Optional environment variables, Render → **Environment**:
+   - `NEGATIVE_DB_JSON` — the declined-merchants list as a JSON array (format in README). Without it
+     every report shows the negative-database check as NOT RUN.
+   - `CLOUDFLARE_API_TOKEN` — a free Cloudflare token with Radar read access, for a second rank source.
+     Tranco needs no key and works without this.
+5. First scan after deploying: check the "Website & traffic intel" card. If "free source" shows a
+   lookup failure for Tranco or Cloudflare Radar, send the message — those two calls could not be
+   exercised against the live services before release.
+6. Rollback: Render → Deploys → previous deploy → **Rollback**.
+
+### Changing a Corepay rule or the registered-agent list
+
+- Thresholds ($50k minimum, peptide and adult history, blocked countries): `COREPAY_RULES` near the
+  bottom of `verticals.js`.
+- Registered-agent addresses: `REGISTERED_AGENT_ADDRESSES` in `checks.js` — one line per address,
+  lower case, abbreviated (`30 n gould st`, city `sheridan`).

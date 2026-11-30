@@ -1,4 +1,4 @@
-# Merchant Intel — backend (Deal Desk v3.1)
+# Merchant Intel — backend (Deal Desk v3.2)
 
 Pulls **real** website/lead data and hands it to the Deal Desk frontend. Vendors and
 direct checks supply the facts; Claude supplies the judgment layer (card-acceptance
@@ -7,8 +7,9 @@ risk, Corepay/Dispu fit, business model, adverse media). **Deterministic rules i
 
 | Field group | Source |
 |---|---|
-| Website status (live / maintenance / password / coming soon / parked / suspended / blocked), platform, policy links, affiliate/MLM + recurring-billing signals | **Direct site check** (homepage + up to 4 relevant internal pages) |
-| Traffic tier, monthly visits, top geographies, channels, global rank | **SimilarWeb** REST API |
+| Website status (live / maintenance / password / coming soon / parked / suspended / blocked), platform, **policy pages (fetched, found only if they load)**, phone-led selling, social links, affiliate/MLM + recurring-billing signals | **Direct site check** (homepage, up to 4 internal pages, every policy candidate) |
+| Traffic tier, monthly visits, top geographies, channels, global rank | **SimilarWeb** REST API → free **Tranco** / **Cloudflare Radar** rank when SimilarWeb has no visits |
+| Corepay rules, registered-agent addresses, ages, negative database | **Deterministic** (`checks.js`, `verticals.js`) |
 | Tech-stack signals | **BuiltWith** Domain API v21 (falls back to detected platform) |
 | Company enrichment + contacts + social | **Hunter.io** v2 |
 | Legal entity: status, formation date, officers | **OpenCorporates** (optional key) → otherwise grounded Claude registry search |
@@ -17,6 +18,59 @@ risk, Corepay/Dispu fit, business model, adverse media). **Deterministic rules i
 
 Every source degrades gracefully — a missing key or failed call drops that section, the
 rest still returns, and `_meta.sources_used` reports what actually returned data.
+
+## What changed in v3.2
+
+Eight changes, all from the travelagentforyou.com scan of 30 Nov 2026.
+
+1. **Policy check loads the pages.** Every homepage link (footer included) is a candidate, then the
+   usual paths (`/terms`, `/privacy`, `/refund-policy`, `/cancellation`, `/faq` and close variants).
+   A policy is **found only if its page loads**: a 404, a redirect to the homepage, a "not found"
+   page or a catch-all route does not count. A linked page with no readable text (JavaScript-rendered)
+   is shown as "check by hand", not as missing. A cancellation or refund section inside a loaded
+   terms page counts and says so. Detail in `site_check.policy_detail`.
+2. **Ages are computed, not guessed.** Domain and entity age come from their dates against today
+   (`ages`), are given to the model as facts, and any model text claiming "under N months" that the
+   dates contradict is removed (`guard_adjustments` records it). "Under 6 months" is only ever
+   raised by the tool itself, when true.
+3. **Social profiles.** Hunter returns handles as objects for some companies; they were string-templated
+   into "[object Object]". Handles are now extracted, merged with social links found on the site, and
+   an empty result reads "none found".
+4. **Travel agency pack (MCC 4722)** — IATA/ARC or consolidator, Seller of Travel registrations
+   (CA, FL, WA, HI, IA), booking-to-travel lead time, phone vs online split, service-fee disclosure.
+   The **travel club pack (5962) applies only when membership or club wording is found**; a 5962 guess
+   without it is moved to candidates and 4722 becomes the working MCC (a declared MCC is never overridden).
+5. **One reserve source.** Reserve and cap come from the vertical guideline only
+   (`boardability.reserve_terms`). Anything the model suggests for reserve, cap, holdback or settlement
+   delay is taken out of the conditions and listed in `boardability.draft_suggestions`, marked DRAFT.
+   Terms from a "Drafted" pack are labelled DRAFT too, not REQUIRED.
+6. **New flags.** Claimed volume vs no traffic data (`volume_vs_no_traffic`); phone-led selling
+   ("Call us now", toll-free numbers); sister brands on the same owner, address or phone
+   (`related_brands`, source-checked); and a known registered-agent address list
+   (`REGISTERED_AGENT_ADDRESSES` in `checks.js` — edit it as new ones turn up).
+7. **Corepay rules** (`corepay_rules`, numbers in `COREPAY_RULES` in `verticals.js`): $50k/month minimum;
+   research-use peptides $250k/month and 6 months of history; adult 3 months of history; no Hong Kong
+   merchants; the nominee-director rule for US acquiring; a negative-database check. A failed rule is a
+   **blocking** gate (HOLD for a human). Missing data is asked for as a REQUIRED condition — never passed.
+8. **Free traffic fallback.** When SimilarWeb returns no visits, the report says why
+   (`web_intel.similarweb_status`) and falls back to a Tranco rank (no key) and, if
+   `CLOUDFLARE_API_TOKEN` is set, a Cloudflare Radar rank. A rank is popularity, not visits, and is
+   labelled that way. "Not in the top 1M" is reported as a finding.
+
+### Negative database
+
+The repo is public, so the declined-merchant list is **not a file in it**. Set one of:
+
+- `NEGATIVE_DB_JSON` — a JSON array pasted into a Render environment variable:
+  `[{"name":"Legal Name LLC","aliases":["Brand"],"domains":["brand.com"],"principals":["Jane Roe"],"reason":"…","date":"2026-11"}]`
+- `NEGATIVE_DB_URL` (+ optional `NEGATIVE_DB_TOKEN`) — a private URL returning that JSON, or CSV with a
+  header row (name, aliases/brands, domains/website, principals, reason, date; lists split by `;`).
+
+Matching is on domain, legal/brand name, a brand name that equals the scanned domain, a principal, and
+every sister brand found. Until one is set the report shows the check as **NOT RUN** and adds a
+condition to check the sheet by hand. `/api/health` shows whether it is connected and how many records loaded.
+
+New application keys for the top bar / JSON body: `country`, `address`, `months` (months of processing history).
 
 ## What changed in v3.1
 
@@ -59,7 +113,8 @@ report as `vertical_requirements`, in the routing note, and in the PDF and CSV.
 | AI-generated adult content | overlay on adult | Corepay guideline |
 | Research peptides (US) | primary | Corepay guideline |
 | Telehealth / online pharmacy (US) | primary | Corepay guideline |
-| Travel club / membership | primary | Drafted — confirm with Underwriting |
+| Travel agency (4722) | primary | Drafted — confirm with Underwriting |
+| Travel club / membership (5962) — only with membership/club wording | primary | Drafted — confirm with Underwriting |
 | Affiliate / MLM business opportunity | overlay | Drafted — confirm with Underwriting |
 | Recurring / negative-option billing | overlay | Drafted — confirm with Underwriting |
 
@@ -155,7 +210,7 @@ already renders: gates and mismatches lead `boardability.conditions`,
 | `server.js` | HTTP layer, vendor calls, website check, the Claude prompt |
 | `checks.js` | Deterministic rules — gates, mismatches, filters, guards. The model cannot override these |
 | `verticals.js` | **Corepay's underwriting guidelines as data. Edit this when a guideline changes** |
-| `checks.test.js` | 25 tests, including replays of the Inspire 2 Shine and boppythots scans |
+| `checks.test.js` | 35 tests, including replays of the Inspire 2 Shine, boppythots and travelagentforyou scans |
 | `merchant-intel.html` | The Deal Desk front end |
 
 ## Setup
@@ -176,6 +231,8 @@ curl http://localhost:3001/api/health
 | `ANTHROPIC_MODEL` | no | default `claude-sonnet-4-6` |
 | `SIMILARWEB_API_KEY`, `BUILTWITH_API_KEY`, `HUNTER_API_KEY` | no | skipped if missing |
 | `OPENCORPORATES_API_TOKEN` | no | registry lookup; without it Claude searches registries and must cite the record |
+| `CLOUDFLARE_API_TOKEN` | no | free token; adds Cloudflare Radar rank beside Tranco |
+| `NEGATIVE_DB_JSON` or `NEGATIVE_DB_URL` (+ `NEGATIVE_DB_TOKEN`) | no | declined-merchant list; without it the check shows NOT RUN |
 | `DEAL_DESK_TOKEN` | no | if set, `/api/enrich` requires `x-deal-desk-token`. **Only set once the frontend sends it.** |
 | `WEB_SEARCH_MAX_USES` | no | default 10 searches per scan |
 | `CACHE_TTL_HOURS` | no | default 24; send `"refresh": true` to bypass |
@@ -185,7 +242,7 @@ curl http://localhost:3001/api/health
 ## Notes
 
 - **Cost per uncached scan:** up to 4 SimilarWeb + 1 BuiltWith + 2 Hunter + 2 OpenCorporates
-  + 1 Claude call with up to `WEB_SEARCH_MAX_USES` searches, plus ≤5 page fetches.
+  + 1 Claude call with up to `WEB_SEARCH_MAX_USES` searches, plus ≤5 page fetches and up to ~25 short policy-page fetches. The free rank lookups run only when SimilarWeb has no visits.
 - **SimilarWeb response shapes vary by plan** — adjust `similarweb()` if your envelope differs.
 - **Not in flow of funds / no PII storage** — the in-memory cache holds report JSON only
   and is cleared on restart.

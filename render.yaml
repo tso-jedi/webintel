@@ -16,6 +16,13 @@ services:
         sync: false
       - key: HUNTER_API_KEY
         sync: false
+      # v3.2 — both optional. Leave blank to skip.
+      # Free Cloudflare API token (Radar read) for a second traffic-rank source.
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      # Declined-merchants list as a JSON array. Never commit it: this repo is public.
+      - key: NEGATIVE_DB_JSON
+        sync: false
       # Non-secret config
       - key: ANTHROPIC_MODEL
         value: claude-sonnet-4-6

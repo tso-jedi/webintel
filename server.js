@@ -1,5 +1,5 @@
 // =============================================================================
-// Merchant Intel backend  (v3 — application context, hard gates, principal
+// Merchant Intel backend  (v3.2 — application context, hard gates, principal
 // screening, name-collision filtering, calibrated confidence)
 // -----------------------------------------------------------------------------
 // POST /api/enrich  { query, region, application?, refresh? }  -> unified intel report
@@ -38,8 +38,12 @@ import {
   foldScreeningIntoFlags, mergeEntity, entityMismatches, deterministicMismatches,
   mergeMismatches, evaluateGates, applyGuards, computeConfidence, primaryMccs,
   parseWhoisField, parseRegistrar,
+  ageInfo, buildAges, scrubAgeClaims, scrubAgeProse, ageObservations, hunterSocial, socialFromLinks, mergeSocial,
+  policyCandidates, judgePolicyPage, fillPolicyFromSections, tollFreeNumbers, phoneSelling, extractOperators,
+  matchAgentAddress, cleanRelatedBrands, similarwebReason, rankTier, parseNegativeDb, matchNegativeDb,
 } from "./checks.js";
-import { PACK_VERSION, detectPacks, isStartupFile, buildVerticalRequirements, checkProhibited } from "./verticals.js";
+import fs from "node:fs";
+import { PACK_VERSION, detectPacks, isStartupFile, buildVerticalRequirements, checkProhibited, settleTravelMcc, evaluateCorepayRules } from "./verticals.js";
 
 const {
   ANTHROPIC_API_KEY,
@@ -49,6 +53,10 @@ const {
   HUNTER_API_KEY,
   OPENCORPORATES_API_TOKEN,
   DEAL_DESK_TOKEN,
+  CLOUDFLARE_API_TOKEN,
+  NEGATIVE_DB_JSON,
+  NEGATIVE_DB_URL,
+  NEGATIVE_DB_TOKEN,
   CACHE_TTL_HOURS = "24",
   WEB_SEARCH_MAX_USES = "10",
   SITE_CHECK_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
@@ -177,8 +185,7 @@ async function domainAge(domain) {
     registrar = parseRegistrar(w);
     source = created ? "WHOIS" : null;
   }
-  let age = null;
-  if (created) { const d = new Date(created); if (!isNaN(d)) { const y = (Date.now() - d) / (365.25 * 864e5); age = y >= 1 ? y.toFixed(1) + "y" : Math.round(y * 12) + "mo"; } }
+  const age = ageInfo(created)?.label || null; // worked out from the date against today
   return { created, changed, registrar, age, source };
 }
 
@@ -275,6 +282,26 @@ function headerIntel(page) {
   return { final_url: page.finalUrl, server: h.get("server"), cdn, powered: h.get("x-powered-by") };
 }
 
+// Fetch every policy candidate (homepage links first, then the usual paths) and
+// mark a policy found only when its page actually loads.
+async function checkPolicies(links, base, homeText) {
+  const cands = policyCandidates(links, base);
+  const detail = {};
+  const texts = {};
+  await Promise.all(Object.entries(cands).map(async ([key, list]) => {
+    let best = null;
+    for (const c of list.slice(0, 5)) {
+      const page = await fetchPage(c.url, 6000);
+      const v = judgePolicyPage({ key, via: c.via, requestedUrl: c.url, page, homeText });
+      if (v.found) { best = v; texts[key] = htmlToText(page.html).slice(0, 30000); break; }
+      if (!best || (v.state === "check_manually" && best.state !== "check_manually") || (v.via === "link" && best.via !== "link" && best.state !== "check_manually")) best = v;
+    }
+    detail[key] = best || { key, found: false, state: "not_loaded", reason: "no link on the homepage and no usual path", via: null, url: null };
+    detail[key].tried = list.slice(0, 5).length;
+  }));
+  return { detail: fillPolicyFromSections(detail, texts), texts };
+}
+
 async function siteCheck(domain) {
   let page = await fetchPage(`https://${domain}`);
   if (page.error) {
@@ -286,18 +313,22 @@ async function siteCheck(domain) {
   const excerpts = [];
   const followed = [];
   let policies = {};
+  let policy_detail = {};
   let platform = null;
+  let links = [];
   if (page.html) {
     const base = page.finalUrl || `https://${domain}`;
-    const links = extractLinks(page.html, base);
+    links = extractLinks(page.html, base);
     const homeText = `${htmlTitle(page.html)} ${htmlToText(page.html)}`;
     texts.push(homeText);
     excerpts.push(homeText.slice(0, 2500));
-    policies = policyLinks(links);
     platform = detectPlatform(page.html);
     if (site.status === "live") {
       const targets = pickFollowLinks(links, domain, 4);
-      const pages = await Promise.all(targets.map((u) => fetchPage(u, 6000)));
+      const [pages, pol] = await Promise.all([
+        Promise.all(targets.map((u) => fetchPage(u, 6000))),
+        checkPolicies(links, base, htmlToText(page.html)).catch(() => ({ detail: {}, texts: {} })),
+      ]);
       pages.forEach((p, i) => {
         if (p.html && p.httpStatus < 400) {
           const t = htmlToText(p.html);
@@ -306,13 +337,22 @@ async function siteCheck(domain) {
           followed.push(targets[i]);
         }
       });
+      policy_detail = pol.detail;
+      for (const [k, t] of Object.entries(pol.texts)) { texts.push(t); excerpts.push(`[${k} policy] ${t.slice(0, 400)}`); }
+      // `policies` keeps its v3 shape (url or null) but is now only set when the page loaded.
+      policies = Object.fromEntries(Object.entries(policy_detail).map(([k, v]) => [k, v.found ? v.url : null]));
     }
   }
   const signals = scanSignals(texts);
+  const allText = texts.join(" \n ");
+  const phone = { ...phoneSelling(signals), toll_free_numbers: tollFreeNumbers(texts), tel_links: (String(page.html || "").match(/href\s*=\s*["']tel:/gi) || []).length };
   return {
-    site: { ...site, platform, policies, pages_scanned: texts.length, followed },
+    site: { ...site, platform, policies, policy_detail, policies_checked: site.status === "live" && !!page.html, pages_scanned: texts.length, followed, phone, operators: extractOperators(allText) },
     signals,
-    excerpt: excerpts.join("\n").slice(0, 4000),
+    links,
+    social: socialFromLinks(links),
+    text: allText.slice(0, 200000),
+    excerpt: excerpts.join("\n").slice(0, 5000),
     http: headerIntel(page),
   };
 }
@@ -347,17 +387,91 @@ async function registryLookup(application) {
 }
 
 // ---- SimilarWeb ------------------------------------------------------------
+// Returns the data AND why it was empty, so the report can say so.
 async function similarweb(domain) {
-  if (!SIMILARWEB_API_KEY) return null;
-  const { start, end } = dateWindow();
-  const SW = "https://api.similarweb.com/v1/website";
-  const base = `api_key=${SIMILARWEB_API_KEY}&format=json&main_domain_only=false`;
+  const errors = [];
   const out = {};
-  try { const j = await jsonFetch(`${SW}/${domain}/total-traffic-and-engagement/visits?${base}&start_date=${start}&end_date=${end}&country=world&granularity=monthly`); const s = j.visits || []; out.visits = s.length ? s[s.length - 1].visits : null; } catch {}
-  try { const j = await jsonFetch(`${SW}/${domain}/geo/traffic-by-country?${base}&start_date=${start}&end_date=${end}`); out.geo = (j.records || []).sort((a, b) => b.share - a.share).slice(0, 4).map((r) => `${countryName(r.country)} (${Math.round(r.share * 100)}%)`); } catch {}
-  try { const j = await jsonFetch(`${SW}/${domain}/traffic-sources/overview-share?${base}&start_date=${start}&end_date=${end}&country=world&granularity=monthly`); const arr = j.visits || j.overview || j.records || (Array.isArray(j) ? j : []); out.channels = (arr || []).map((x) => { const l = x.source_type || x.source || x.channel || x.name; const sh = x.share ?? x.value; return l && sh != null ? `${l} (${Math.round(sh * 100)}%)` : null; }).filter(Boolean).slice(0, 5); } catch {}
-  try { const j = await jsonFetch(`${SW}/${domain}/global-rank/global-rank?${base}`); out.rank = j.global_rank?.rank ?? j.rank ?? null; } catch {}
+  if (SIMILARWEB_API_KEY) {
+    const { start, end } = dateWindow();
+    const SW = "https://api.similarweb.com/v1/website";
+    const base = `api_key=${SIMILARWEB_API_KEY}&format=json&main_domain_only=false`;
+    const grab = async (label, url, fn) => { try { fn(await jsonFetch(url)); } catch (e) { errors.push(`${label}: ${e?.name === "TimeoutError" ? "timeout" : e.message}`); } };
+    await grab("visits", `${SW}/${domain}/total-traffic-and-engagement/visits?${base}&start_date=${start}&end_date=${end}&country=world&granularity=monthly`, (j) => { const s = j.visits || []; out.visits = s.length ? s[s.length - 1].visits : null; });
+    await grab("geo", `${SW}/${domain}/geo/traffic-by-country?${base}&start_date=${start}&end_date=${end}`, (j) => { out.geo = (j.records || []).sort((a, b) => b.share - a.share).slice(0, 4).map((r) => `${countryName(r.country)} (${Math.round(r.share * 100)}%)`); });
+    await grab("channels", `${SW}/${domain}/traffic-sources/overview-share?${base}&start_date=${start}&end_date=${end}&country=world&granularity=monthly`, (j) => { const arr = j.visits || j.overview || j.records || (Array.isArray(j) ? j : []); out.channels = (arr || []).map((x) => { const l = x.source_type || x.source || x.channel || x.name; const sh = x.share ?? x.value; return l && sh != null ? `${l} (${Math.round(sh * 100)}%)` : null; }).filter(Boolean).slice(0, 5); });
+    await grab("rank", `${SW}/${domain}/global-rank/global-rank?${base}`, (j) => { out.rank = j.global_rank?.rank ?? j.rank ?? null; });
+  }
+  out.reason = similarwebReason({ hasKey: !!SIMILARWEB_API_KEY, errors, gotVisits: out.visits != null });
   return out;
+}
+
+// ---- Free traffic fallback: Tranco, then Cloudflare Radar ----------------------------
+// Both give a popularity RANK, not visits. Used only when SimilarWeb has no visits.
+async function tranco(domain) {
+  try {
+    const j = await jsonFetch(`https://tranco-list.eu/api/ranks/domain/${encodeURIComponent(domain)}`);
+    const ranks = (Array.isArray(j?.ranks) ? j.ranks : []).filter((r) => r && typeof r.rank === "number");
+    if (!ranks.length) return { ok: true, rank: null, unranked: true };
+    ranks.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    return { ok: true, rank: ranks[0].rank, date: ranks[0].date, unranked: false };
+  } catch (e) { return { ok: false, error: e?.name === "TimeoutError" ? "timeout" : e.message }; }
+}
+async function cloudflareRadar(domain) {
+  if (!CLOUDFLARE_API_TOKEN) return { ok: false, error: "CLOUDFLARE_API_TOKEN not set" };
+  try {
+    const j = await jsonFetch(`https://api.cloudflare.com/client/v4/radar/ranking/domain/${encodeURIComponent(domain)}`, { headers: { authorization: `Bearer ${CLOUDFLARE_API_TOKEN}` } });
+    const d = j?.result?.details_0 || (Array.isArray(j?.result?.details) ? j.result.details[0] : null) || j?.result || {};
+    const rank = typeof d.rank === "number" ? d.rank : null;
+    const bucket = d.bucket != null ? String(d.bucket) : null;
+    return { ok: true, rank, bucket, unranked: rank == null && !bucket, geo: (d.top_locations || []).slice(0, 4).map((l) => l.locationName || l.locationCode).filter(Boolean) };
+  } catch (e) {
+    if (/\b404\b/.test(e.message)) return { ok: true, rank: null, bucket: null, unranked: true };
+    return { ok: false, error: e?.name === "TimeoutError" ? "timeout" : e.message };
+  }
+}
+async function trafficIntel(domain) {
+  const sw = await similarweb(domain).catch((e) => ({ reason: `SimilarWeb error: ${e.message}` }));
+  const t = { source: null, visits: sw.visits ?? null, rank: sw.rank ?? null, bucket: null, unranked: false, rank_source: sw.rank ? "SimilarWeb" : null, similarweb_reason: sw.reason || null, notes: [], geo: sw.geo || [], channels: sw.channels || [] };
+  if (t.visits != null) { t.source = "SimilarWeb"; return { sw, traffic: t }; }
+  const [tr, cf] = await Promise.all([tranco(domain), cloudflareRadar(domain)]);
+  if (tr.ok && tr.rank != null) { t.source = "Tranco"; t.rank = tr.rank; t.rank_source = "Tranco"; t.notes.push(`Tranco rank #${tr.rank.toLocaleString("en-US")}${tr.date ? ` (${tr.date})` : ""}`); }
+  if (cf.ok && (cf.rank != null || cf.bucket)) {
+    if (!t.source) { t.source = "Cloudflare Radar"; t.rank = cf.rank; t.rank_source = "Cloudflare Radar"; }
+    t.bucket = cf.bucket;
+    t.notes.push(`Cloudflare Radar ${cf.rank != null ? `rank #${cf.rank.toLocaleString("en-US")}` : `top ${Number(cf.bucket).toLocaleString("en-US")} bucket`}`);
+    if (!t.geo.length && cf.geo?.length) t.geo = cf.geo;
+  }
+  if (!t.source) {
+    const answered = [tr.ok && "Tranco", cf.ok && "Cloudflare Radar"].filter(Boolean);
+    if (answered.length) { t.unranked = true; t.source = answered.join(" + "); t.notes.push(`Not ranked by ${answered.join(" or ")} — outside the top 1M sites`); }
+    if (!tr.ok) t.notes.push(`Tranco lookup failed: ${tr.error}`);
+    if (!cf.ok && CLOUDFLARE_API_TOKEN) t.notes.push(`Cloudflare Radar lookup failed: ${cf.error}`);
+  }
+  return { sw, traffic: t };
+}
+
+// ---- Negative database (declined merchants) ---------------------------------------------
+// Kept OUT of the repo on purpose (the repo is public). Sources, first one that is set:
+//   NEGATIVE_DB_URL   a private URL returning JSON or CSV (optional NEGATIVE_DB_TOKEN bearer)
+//   NEGATIVE_DB_JSON  the JSON array pasted into a Render environment variable
+//   ./negative-db.json  local file, for running on your own machine only
+let negCache = null;
+async function loadNegativeDb() {
+  if (negCache && Date.now() - negCache.t < 15 * 60e3) return negCache.v;
+  let v = { configured: false, entries: [], source: null, error: null };
+  try {
+    if (NEGATIVE_DB_URL) {
+      const r = await fetch(NEGATIVE_DB_URL, { headers: NEGATIVE_DB_TOKEN ? { authorization: `Bearer ${NEGATIVE_DB_TOKEN}` } : {}, signal: AbortSignal.timeout(10000) });
+      if (!ok(r)) throw new Error(`negative database URL returned ${r.status}`);
+      v = { configured: true, entries: parseNegativeDb(await r.text()), source: "NEGATIVE_DB_URL", error: null };
+    } else if (NEGATIVE_DB_JSON) {
+      v = { configured: true, entries: parseNegativeDb(NEGATIVE_DB_JSON), source: "NEGATIVE_DB_JSON", error: null };
+    } else if (fs.existsSync(new URL("./negative-db.json", import.meta.url))) {
+      v = { configured: true, entries: parseNegativeDb(fs.readFileSync(new URL("./negative-db.json", import.meta.url), "utf8")), source: "negative-db.json", error: null };
+    }
+  } catch (e) { v = { configured: false, entries: [], source: null, error: `could not load: ${e.message}` }; }
+  negCache = { t: Date.now(), v };
+  return v;
 }
 
 // ---- BuiltWith -------------------------------------------------------------
@@ -386,7 +500,7 @@ async function hunter(domain) {
     const j = await jsonFetch(`https://api.hunter.io/v2/companies/find?domain=${domain}&api_key=${HUNTER_API_KEY}`);
     const d = j.data || {};
     out.company = { name: d.name || out.org || null, industry: d.category?.industry || null, employees: d.metrics?.employees || d.metrics?.employeesRange || null, founded: d.foundedYear ? String(d.foundedYear) : null, hq: [d.geo?.city, d.geo?.state, d.geo?.country].filter(Boolean).join(", ") || null, description: d.description || null };
-    out.social = [d.twitter && `Twitter/X @${d.twitter}`, d.linkedin && `LinkedIn: ${d.linkedin}`, d.facebook && `Facebook: ${d.facebook}`, d.instagram && `Instagram @${d.instagram}`, d.youtube && `YouTube: ${d.youtube}`].filter(Boolean);
+    out.social = hunterSocial(d); // handles arrive as strings OR objects — never template them directly
   } catch {}
   const has = out.contacts?.length || out.org || out.company?.name || out.company?.description || out.social?.length;
   return has ? out : null;
@@ -401,10 +515,12 @@ const SCHEMA =
   '"boardability":{"verdict":"PRE-CHECK PASS"|"CONDITIONAL"|"DECLINE"|"ESCALATE","rationale":string,"conditions":string[],"routing_note":string},' +
   '"outreach":{"angle":string,"possible_contacts":string[]},' +
   '"adverse_media":{"flags":[{"subject":string,"match_basis":"domain"|"legal_name"|"dba"|"principal"|"linked_company"|"registry"|"similar_name_only","kind":"third_party_adverse"|"structural_risk","claim":string,"severity":"high"|"medium"|"low","url":string}],"summary":string,"regulatory":string},' +
-  '"entity_verification":{"found":boolean,"legal_name":string,"registry_id":string,"jurisdiction":string,"status":string,"formation_date":string,"officers":string[],"registered_address_type":"residential"|"commercial"|"virtual_office"|"registered_agent"|"unknown","source_url":string},' +
+  '"entity_verification":{"found":boolean,"legal_name":string,"registry_id":string,"jurisdiction":string,"status":string,"formation_date":string,"officers":string[],"registered_address":string,"registered_address_type":"residential"|"commercial"|"virtual_office"|"registered_agent"|"unknown","source_url":string},' +
+  '"related_brands":[{"name":string,"domain":string,"link_basis":"same_owner"|"same_address"|"same_phone"|"same_entity"|"stated_on_site","evidence":string,"url":string}],' +
+  '"nominee_signals":string[],' +
   '"principal_screening":[{"subject":string,"type":"principal"|"linked_company","summary":string,"findings":[{"claim":string,"severity":"high"|"medium"|"low","url":string}]}],' +
   '"consistency_check":{"summary":string,"mismatches":[{"field":string,"declared":string,"observed":string,"severity":"high"|"medium"|"low","note":string}]},' +
-  '"company_fill":{"summary":string,"industry":string,"founded":string,"app_presence":string,"hq":string}}';
+  '"company_fill":{"summary":string,"industry":string,"founded":string,"app_presence":string,"hq":string,"business_address":string}}';
 
 const SYSTEM = [
   "You are a merchant-intelligence analyst for Corepay (a global high-risk PSP and US acquirer) and Dispu (its chargeback/dispute platform). Research with web_search and return an underwriting PRE-CHECK as JSON.",
@@ -421,10 +537,16 @@ const SYSTEM = [
   "8. boardability.verdict is one of 'PRE-CHECK PASS', 'CONDITIONAL', 'DECLINE', 'ESCALATE'. Conditions must be concrete (reserve %, caps, documents, licences such as Seller of Travel, age verification, descriptor). routing_note is factual and structured with no marketing tone: merchant, domain, declared vs observed business, MCC, risk class, top flags with subject, conditions, next step.",
   "9. If referral_partner is provided, outreach.angle must state that communication goes through the partner and possible_contacts must be empty.",
   "10. corepay_fit.score (0-100) reflects fit AND evidence quality; do not exceed 60 when the site is not live or the declared business cannot be observed.",
+  "11. Ages: the context gives `ages`, computed from the registration and formation dates against today's date (`ages.as_of`). Use those figures as given. Never call a domain or entity 'under', 'less than' or 'fewer than' N months old unless `ages` says so, and do not do your own date arithmetic.",
+  "12. Travel MCC: a business that sells tickets, flights, hotels, cruises or packages - including by inbound phone - is a travel agency, MCC 4722. Use 5962 only where membership or club wording, or outbound telemarketing, is actually evidenced on the site or the application, and say where.",
+  "13. Reserve and cap: Corepay takes reserve and cap from its vertical guideline only. Do not present a reserve percentage, cap or settlement delay as a Corepay term; anything you suggest is shown to the user as a draft.",
+  "14. Sister brands: look for other brands or websites run by the same owner, legal entity, phone number or address (site_check gives you the phone numbers, operator statements and outbound links found on the site). Report each in related_brands with the basis, a one-line evidence statement and the exact source URL. Do not guess from a similar name.",
+  "15. nominee_signals: for a US entity, list concrete observations suggesting the named US director or manager is only nominal (operators evidently based abroad with a single US officer who has no footprint in the business, an officer who fronts many unrelated companies). Empty array when there is nothing concrete.",
+  "16. Addresses: give the registered address in entity_verification.registered_address and the operating address in company_fill.business_address when you find them, exactly as published.",
   "Respond with ONLY valid JSON, no markdown, no fences. Keep arrays to 3-6 short items. Schema: " + SCHEMA,
 ].join("\n");
 
-async function synthesize({ query, region, domain, vendor, di, application, sc, registry, detMismatches }) {
+async function synthesize({ query, region, domain, vendor, di, application, sc, registry, detMismatches, ages, traffic }) {
   if (!ANTHROPIC_API_KEY) return null;
   const ctx = {
     vendor,
@@ -432,9 +554,14 @@ async function synthesize({ query, region, domain, vendor, di, application, sc, 
     dns: di?.dns ? { provider: nsProvider(di.dns.ns), email: mxProvider(di.dns.mx) } : null,
     site_check: {
       status: sc.site.status, http_status: sc.site.http_status, final_url: sc.site.final_url, title: sc.site.title,
-      evidence: sc.site.evidence, platform: sc.site.platform, policies: sc.site.policies, signals: sc.signals,
+      evidence: sc.site.evidence, platform: sc.site.platform, signals: sc.signals,
+      policy_pages: Object.fromEntries(Object.entries(sc.site.policy_detail || {}).map(([k, v]) => [k, v.found ? `found: ${v.url}` : `${v.state === "check_manually" ? "could not be verified" : "NOT found"} (${v.reason})`])),
+      phone: sc.site.phone, operator_statements: sc.site.operators, social_links_on_site: sc.social,
+      outbound_domains: [...new Set((sc.links || []).map((l) => cleanDomain(l.href)).filter((d) => d && d !== domain && !d.endsWith("." + domain)))].slice(0, 25),
       text_excerpt: sc.excerpt,
     },
+    ages,
+    traffic: traffic ? { source: traffic.source, visits: traffic.visits, rank: traffic.rank, unranked: traffic.unranked, similarweb: traffic.similarweb_reason } : null,
     application: application || null,
     registry_lookup: registry || null,
     deterministic_mismatches: detMismatches,
@@ -489,36 +616,57 @@ app.post("/api/enrich", requireToken, async (req, res) => {
       if (hit) return res.json({ ...hit, _meta: { ...hit._meta, cache: "hit" } });
     }
 
-    const [sw, bw, hu, di, sc, registry] = await Promise.all([
-      similarweb(domain).catch(() => null),
+    const [ti, bw, hu, di, sc, registry, negDb] = await Promise.all([
+      trafficIntel(domain),
       builtwith(domain).catch(() => null),
       hunter(domain).catch(() => null),
       domainIntel(domain).catch(() => null),
       siteCheck(domain),
       registryLookup(application).catch(() => null),
+      loadNegativeDb(),
     ]);
+    const { sw, traffic } = ti;
     if (di) di.http = sc.http;
     const swHas = !!(sw && (sw.visits != null || sw.geo?.length || sw.channels?.length || sw.rank));
     const bwHas = !!(bw && bw.tech?.length);
-    const vendor = { similarweb: swHas ? sw : null, builtwith: bwHas ? bw : null, hunter: hu ? { company: hu.company, social: hu.social, contacts: hu.contacts } : null };
+    const vendor = { similarweb: swHas ? { visits: sw.visits, geo: sw.geo, channels: sw.channels, rank: sw.rank } : null, builtwith: bwHas ? bw : null, hunter: hu ? { company: hu.company, social: hu.social, contacts: hu.contacts } : null };
 
     const detMismatches = deterministicMismatches({
-      application, site: sc.site, signals: sc.signals, trafficVisits: sw?.visits ?? null, domainCreated: di?.age?.created || null,
+      application, site: sc.site, signals: sc.signals, trafficVisits: sw?.visits ?? null, domainCreated: di?.age?.created || null, traffic,
     });
+
+    // Ages known before the judgment layer runs (registry date may refine them after).
+    const preAges = buildAges({ domainCreated: di?.age?.created, entityFormation: registry?.verified ? registry.formation_date : null, declaredIncorporation: application?.incorporation_date });
 
     let synth = null;
     let citations = [];
     try {
-      const s = await synthesize({ query: head, region: body.region, domain, vendor, di, application, sc, registry, detMismatches });
+      const s = await synthesize({ query: head, region: body.region, domain, vendor, di, application, sc, registry, detMismatches, ages: preAges, traffic });
       if (s) { synth = s.data; citations = s.citations || []; }
     } catch (e) { console.error("synthesize failed:", e.message); }
     const fill = synth?.company_fill || {};
 
-    // adverse vs structural, screening, entity
+    // entity first: its formation date fixes the ages every later check uses
+    const entity = mergeEntity({ registry, claude: synth?.entity_verification, citations, application });
+    if (entity && !entity.registered_address && synth?.entity_verification?.registered_address) entity.registered_address = synth.entity_verification.registered_address;
+    const ages = buildAges({ domainCreated: di?.age?.created, entityFormation: entity?.verified ? entity.formation_date : null, declaredIncorporation: application?.incorporation_date });
+    const ageFixes = [];
+    const scrubList = (arr, where) => { const r = scrubAgeClaims(arr, ages); if (r.removed.length) ageFixes.push(`${r.removed.length} false age claim(s) removed from ${where}`); return r.kept; };
+    const scrubText = (t, where) => { const r = scrubAgeProse(t, ages); if (r.removed) ageFixes.push(`false age claim removed from ${where}`); return r.text; };
+    if (synth) {
+      if (synth.adverse_media) { synth.adverse_media.flags = scrubList(synth.adverse_media.flags, "flags"); synth.adverse_media.summary = scrubText(synth.adverse_media.summary, "adverse-media summary"); }
+      if (synth.payment_risk) { synth.payment_risk.vertical_flags = scrubList(synth.payment_risk.vertical_flags, "vertical flags"); synth.payment_risk.rationale = scrubText(synth.payment_risk.rationale, "risk rationale"); }
+      if (synth.corepay_fit) { synth.corepay_fit.watchouts = scrubList(synth.corepay_fit.watchouts, "watchouts"); synth.corepay_fit.reasons = scrubList(synth.corepay_fit.reasons, "fit reasons"); }
+      if (synth.boardability) { synth.boardability.conditions = scrubList(synth.boardability.conditions, "conditions"); synth.boardability.rationale = scrubText(synth.boardability.rationale, "boardability rationale"); synth.boardability.routing_note = String(synth.boardability.routing_note || "").split("\n").map((l) => scrubAgeProse(l, ages).text).join("\n"); }
+      if (synth.consistency_check) synth.consistency_check.mismatches = scrubList(synth.consistency_check.mismatches, "mismatches");
+      if (fill.summary) fill.summary = scrubText(fill.summary, "company summary");
+    }
+
+    // adverse vs structural, screening
     const { flags, structural, dropped } = filterFlags(synth?.adverse_media?.flags, citations);
     const principal_screening = cleanScreening(synth?.principal_screening, citations);
     const allFlags = foldScreeningIntoFlags(flags, principal_screening);
-    const entity = mergeEntity({ registry, claude: synth?.entity_verification, citations, application });
+    const related_brands = cleanRelatedBrands(synth?.related_brands, { citations, siteLinks: sc.links, domain });
 
     // Name-collision filter, with one exemption: a citation that evidenced the
     // registry record or a kept finding is about this merchant by definition,
@@ -526,43 +674,65 @@ app.post("/api/enrich", requireToken, async (req, res) => {
     const needles = buildNeedles({ domain, application });
     const { relevant, discarded } = splitCitations(citations, needles);
     const evidenceUrls = new Set(
-      [entity?.source_url, ...allFlags.map((f) => f.url), ...principal_screening.flatMap((p) => p.findings.map((f) => f.url))].filter(Boolean)
+      [entity?.source_url, ...allFlags.map((f) => f.url), ...principal_screening.flatMap((p) => p.findings.map((f) => f.url)), ...related_brands.map((b) => b.url)].filter(Boolean)
     );
     const relevantUrls = new Set(relevant.map((c) => c.url));
     const rescued = discarded.filter((c) => evidenceUrls.has(c.url) && !relevantUrls.has(c.url)).map((c) => ({ ...c, matched: "used as evidence" }));
     const relevantSources = [...relevant, ...rescued];
     const discardedCount = discarded.length - rescued.length;
 
-    // consistency + vertical packs + gates + guards
+    // consistency + vertical packs + Corepay rules + gates + guards
     const { mismatches, demoted } = mergeMismatches(
       [...detMismatches, ...entityMismatches({ entity, application })],
       synth?.consistency_check?.mismatches,
       { hasApplication: !!application }
     );
-    const packs = detectPacks({
-      signals: sc.signals,
-      primaryMccs: primaryMccs(synth?.payment_risk, application),
-      application,
-      businessModelText: [synth?.business_model?.type, synth?.business_model?.monetization, (synth?.business_model?.products || []).join(" ")].filter(Boolean).join(" "),
-    });
+    const businessModelText = [synth?.business_model?.type, synth?.business_model?.monetization, (synth?.business_model?.products || []).join(" ")].filter(Boolean).join(" ");
+    const mccFix = settleTravelMcc(synth?.payment_risk, { signals: sc.signals, application, text: businessModelText });
+    const packs = detectPacks({ signals: sc.signals, primaryMccs: primaryMccs(synth?.payment_risk, application), application, businessModelText });
     const startup = isStartupFile({ application, site: sc.site, entityFormationDate: entity?.formation_date, domainCreated: di?.age?.created });
     const vertical_requirements = buildVerticalRequirements(packs, { startup });
     const prohibited = checkProhibited(packs, [sc.excerpt, JSON.stringify(sc.signals || {}), synth?.business_model?.type, (synth?.business_model?.products || []).join(" ")].filter(Boolean).join(" "));
-    const gates = evaluateGates({ application, site: sc.site, mismatches, entity, synthOk: !!synth, prohibited });
-    const guarded = applyGuards({
-      synth, gates, mismatches, signals: sc.signals, application,
-      verticals: vertical_requirements,
-      observations: demoted.map((d) => `Observed (no application to compare against): ${d}`),
-    });
-    const confidence = computeConfidence({
-      synthOk: !!synth, site: sc.site, trafficVisits: sw?.visits ?? null, entity, application,
-      relevantSources: relevantSources.length, principalsScreened: principal_screening.some((p) => p.type === "principal"), mismatches,
+
+    const agentAddresses = matchAgentAddress(sc.text, entity?.registered_address, application?.address, fill.business_address, fill.hq, hu?.company?.hq);
+    if (agentAddresses.length && entity && (!entity.registered_address_type || entity.registered_address_type === "unknown")) entity.registered_address_type = "registered_agent";
+    const negHits = negDb.configured ? matchNegativeDb(negDb.entries, { domain, application, entity, relatedBrands: related_brands, brand: hu?.company?.name || hu?.org }) : [];
+    const corepay_rules = evaluateCorepayRules({
+      application, packIds: packs.map((p) => p.id), entity, region: body.region, hqText: [fill.hq, fill.business_address, hu?.company?.hq].filter(Boolean).join(" "),
+      siteText: sc.text, domain, negative: { configured: negDb.configured, entries: negDb.entries.length, hits: negHits, error: negDb.error },
+      nomineeSignals: Array.isArray(synth?.nominee_signals) ? synth.nominee_signals : [], agentAddresses, mismatches,
     });
 
-    const regDate = di?.age?.created ? String(di.age.created).slice(0, 10) : null;
+    const gates = evaluateGates({ application, site: sc.site, mismatches, entity, synthOk: !!synth, prohibited, rules: corepay_rules });
+    const guarded = applyGuards({
+      synth, gates, mismatches, signals: sc.signals, application,
+      verticals: vertical_requirements, rules: corepay_rules,
+      observations: demoted.map((d) => `Observed (no application to compare against): ${d}`),
+    });
+    if (mccFix) guarded.adjustments.push(mccFix);
+    guarded.adjustments.push(...ageFixes);
+    const confidence = computeConfidence({
+      synthOk: !!synth, site: sc.site, trafficVisits: sw?.visits ?? null, trafficRank: traffic.rank, trafficUnranked: traffic.unranked, entity, application,
+      relevantSources: relevantSources.length, principalsScreened: principal_screening.some((p) => p.type === "principal"), mismatches, negativeDbConfigured: negDb.configured,
+    });
+
+    // Deal Desk's own observations (deterministic — not from the model)
+    const det = (claim, severity = "medium") => ({ claim, url: "", subject: domain, match_basis: "deal_desk_check", severity, deterministic: true });
+    const ownObservations = [
+      ...ageObservations(ages).map((o) => det(o.claim, o.severity)),
+      ...agentAddresses.map((a) => det(`Address ${a.address} is a known registered-agent / virtual-office address — it shows where the paperwork is filed, not where the business operates. Ask for the operating address`)),
+      ...(sc.site.phone.phone_led ? [det(`Phone-led selling: ${sc.site.phone.evidence.slice(0, 4).join(", ")}${sc.site.phone.toll_free_numbers.length ? ` · toll-free ${sc.site.phone.toll_free_numbers.join(", ")}` : ""} — sales are likely closed by phone (MOTO); confirm the phone vs online split`)] : []),
+      ...(related_brands.length ? [det(`${related_brands.length} sister brand${related_brands.length > 1 ? "s" : ""} linked by owner, address or phone number (${related_brands.map((b) => b.domain || b.name).slice(0, 4).join(", ")}) — underwrite as a group and ask for processing history on each`)] : []),
+      ...(!application?.monthly_volume && traffic.unranked ? [det("No measurable web traffic (not in the top 1M sites) — any volume claim will need another explanation: phone sales, affiliates or other domains", "low")] : []),
+    ];
+    const risk_observations = [...ownObservations, ...structural];
+
+    const regDate = ages.domain?.date || null;
     const entityLine = entity?.verified
       ? [entity.jurisdiction, entity.registry_id, entity.formation_date && `formed ${String(entity.formation_date).slice(0, 10)}`, entity.status].filter(Boolean).join(" · ") + " (registry)"
       : null;
+    const social = mergeSocial(hu?.social || [], sc.social);
+    const rankNote = traffic.rank != null ? `${traffic.rank_source} rank #${num(traffic.rank)}` : "";
 
     const report = {
       company: {
@@ -576,15 +746,21 @@ app.post("/api/enrich", requireToken, async (req, res) => {
       },
       business_model: synth?.business_model || { type: "", monetization: "", products: [] },
       web_intel: {
-        traffic_tier: trafficTier(sw?.visits),
-        monthly_visits_estimate: sw?.visits != null ? `${num(sw.visits)} (SimilarWeb, latest mo.)` : "n/a",
-        top_geographies: sw?.geo || [],
+        traffic_tier: sw?.visits != null ? trafficTier(sw.visits) : rankTier(traffic.rank, traffic.unranked),
+        monthly_visits_estimate: sw?.visits != null ? `${num(sw.visits)} (SimilarWeb, latest mo.)` : traffic.rank != null ? `n/a — rank only (${rankNote})` : "n/a",
+        traffic_source: traffic.source || "none",
+        rank: traffic.rank,
+        rank_source: traffic.rank_source,
+        unranked: traffic.unranked,
+        similarweb_status: traffic.similarweb_reason ? `No SimilarWeb visits: ${traffic.similarweb_reason}` : "SimilarWeb returned visits",
+        fallback_notes: traffic.notes,
+        top_geographies: traffic.geo || [],
         primary_channels: sw?.channels || [],
         tech_signals: bw?.tech?.length ? bw.tech : sc.site.platform ? [sc.site.platform] : [],
-        notable: sw?.rank ? `SimilarWeb global rank #${num(sw.rank)}` : "",
+        notable: [rankNote, traffic.source && traffic.source !== "SimilarWeb" && traffic.rank != null ? "a rank measures popularity, not visits" : ""].filter(Boolean).join(" — "),
       },
       infrastructure: {
-        domain_age: di?.age?.age ? `${di.age.age}${regDate ? ` (registered ${regDate})` : ""}` : regDate || "",
+        domain_age: ages.domain ? `${ages.domain.label} (registered ${ages.domain.date})` : "",
         registrar: di?.age?.registrar || "",
         dns_provider: nsProvider(di?.dns?.ns) || "",
         email_provider: mxProvider(di?.dns?.mx) || "",
@@ -594,10 +770,13 @@ app.post("/api/enrich", requireToken, async (req, res) => {
         ssl_expiry: di?.ssl?.valid_to || "",
         spf: di?.dns?.spf ? "present" : di?.dns?.txt ? "none" : "",
       },
-      digital_presence: { social: hu?.social || [], app_presence: fill.app_presence || "" },
+      ages,
+      digital_presence: { social, social_status: social.length ? "found" : "none found", app_presence: fill.app_presence || "" },
       payment_risk: guarded.payment_risk,
       boardability: guarded.boardability,
       corepay_fit: guarded.corepay_fit,
+      corepay_rules,
+      related_brands,
       adverse_media: {
         flags: allFlags,
         summary: synth?.adverse_media?.summary || "",
@@ -608,7 +787,7 @@ app.post("/api/enrich", requireToken, async (req, res) => {
       },
       // Observations about the merchant's own setup. Kept apart from adverse
       // media so a clean third-party record is not shown as a red flag.
-      risk_observations: structural,
+      risk_observations,
       outreach: {
         ...guarded.outreach,
         possible_contacts: guarded.outreach.suppressed
@@ -616,11 +795,9 @@ app.post("/api/enrich", requireToken, async (req, res) => {
           : hu?.contacts?.length ? hu.contacts : guarded.outreach.possible_contacts || [],
       },
 
-      // ---- new in v3 (frontend panels to be added; key points are also folded
-      //      into boardability / corepay_fit / adverse_media above) ----
-      site_check: { ...sc.site, signals: sc.signals },
+      site_check: { ...sc.site, signals: sc.signals, registered_agent_addresses: agentAddresses },
       application: application,
-      consistency: { mismatches, summary: synth?.consistency_check?.summary || "" },
+      consistency: { mismatches, summary: scrubAgeProse(synth?.consistency_check?.summary || "", ages).text },
       gates,
       entity_verification: entity,
       principal_screening,
@@ -628,7 +805,7 @@ app.post("/api/enrich", requireToken, async (req, res) => {
       guard_adjustments: guarded.adjustments,
       confidence_detail: confidence,
 
-      sources: [swHas && "SimilarWeb", bwHas && "BuiltWith", hu && "Hunter", di && "Domain/DNS", "Site check", registry?.verified && "OpenCorporates", synth && "Claude+web"].filter(Boolean),
+      sources: [swHas && "SimilarWeb", traffic.source && traffic.source !== "SimilarWeb" && traffic.source, bwHas && "BuiltWith", hu && "Hunter", di && "Domain/DNS", "Site check", registry?.verified && "OpenCorporates", negDb.configured && "Negative database", synth && "Claude+web"].filter(Boolean),
       confidence: confidence.level,
       _meta: {
         version: VERSION,
@@ -636,7 +813,7 @@ app.post("/api/enrich", requireToken, async (req, res) => {
         resolved_domain: domain,
         cache: "miss",
         application_context: !!application,
-        sources_used: { similarweb: swHas, builtwith: bwHas, hunter: !!hu, domain: !!di, site_check: true, opencorporates: !!registry?.verified, claude: !!synth },
+        sources_used: { similarweb: swHas, free_rank: !!(traffic.source && traffic.source !== "SimilarWeb"), builtwith: bwHas, hunter: !!hu, domain: !!di, site_check: true, opencorporates: !!registry?.verified, negative_db: negDb.configured, claude: !!synth },
       },
     };
     cacheSet(cacheKey, report);
@@ -647,14 +824,17 @@ app.post("/api/enrich", requireToken, async (req, res) => {
   }
 });
 
-app.get("/api/health", (_req, res) =>
+app.get("/api/health", async (_req, res) => {
+  const neg = await loadNegativeDb();
   res.json({
     ok: true,
     version: VERSION,
     token_required: !!DEAL_DESK_TOKEN,
-    keys: { anthropic: !!ANTHROPIC_API_KEY, similarweb: !!SIMILARWEB_API_KEY, builtwith: !!BUILTWITH_API_KEY, hunter: !!HUNTER_API_KEY, opencorporates: !!OPENCORPORATES_API_TOKEN },
-  })
-);
+    keys: { anthropic: !!ANTHROPIC_API_KEY, similarweb: !!SIMILARWEB_API_KEY, cloudflare_radar: !!CLOUDFLARE_API_TOKEN, builtwith: !!BUILTWITH_API_KEY, hunter: !!HUNTER_API_KEY, opencorporates: !!OPENCORPORATES_API_TOKEN },
+    traffic_fallback: CLOUDFLARE_API_TOKEN ? "Tranco + Cloudflare Radar" : "Tranco",
+    negative_db: { connected: neg.configured, records: neg.entries.length, source: neg.source, error: neg.error },
+  });
+});
 
 if (process.env.NODE_ENV !== "test") app.listen(PORT, () => console.log(`Merchant Intel backend v${VERSION} on :${PORT}`));
 export default app;

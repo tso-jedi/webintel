@@ -130,7 +130,7 @@
         </div>
         <p class="sub">Lead enrichment &amp; website intel · card-acceptance risk lens</p>
       </div>
-      <span class="corner">COREPAY / DISPU<br>DEAL DESK</span>
+      <span class="corner">COREPAY / DISPU<br>DEAL DESK · v3.2</span>
     </div>
 
     <div class="bar">
@@ -159,15 +159,18 @@
       <div class="lbl">APPLICATION CONTEXT — what the merchant declared on the precheck. The scan checks it against the website, the registry and public records. Live mode only.</div>
       <div class="ctxgrid">
         <label>LEGAL ENTITY<input id="c_legal" placeholder="Example Holdings, LLC" /></label>
-        <label>STATE / COUNTRY<input id="c_state" placeholder="FL" /></label>
+        <label>US STATE<input id="c_state" placeholder="FL" /></label>
+        <label>COUNTRY OF INCORPORATION<input id="c_country" placeholder="United States" /></label>
         <label>INCORPORATED<input id="c_inc" placeholder="2024-04-04" /></label>
         <label>DECLARED BUSINESS<input id="c_vertical" placeholder="Travel membership" /></label>
         <label>AVG TICKET (USD)<input id="c_ticket" inputmode="decimal" placeholder="140" /></label>
         <label>MONTHLY VOLUME (USD)<input id="c_volume" inputmode="decimal" placeholder="140000" /></label>
         <label>MONTHLY TRANSACTIONS<input id="c_txns" inputmode="numeric" placeholder="1000" /></label>
         <label>PREVIOUSLY ACCEPTED CARDS<select id="c_history"><option value="">Not stated</option><option value="yes">Yes</option><option value="no">No</option></select></label>
+        <label>MONTHS OF PROCESSING HISTORY<input id="c_months" inputmode="numeric" placeholder="6" /></label>
         <label>CURRENT PROCESSOR<input id="c_proc" /></label>
         <label>CURRENT MCC<input id="c_mcc" placeholder="4-digit code" /></label>
+        <label class="wide">BUSINESS ADDRESS — checked against known registered-agent addresses<input id="c_address" placeholder="Street, city, state" /></label>
         <label class="wide">REFERRED BY — partner name; hides direct outreach<input id="c_ref" /></label>
         <label class="wide">PRINCIPALS — separate with ;<input id="c_principals" placeholder="Jane Doe; John Doe" /></label>
         <label class="wide">LINKED COMPANIES TO SCREEN — prior employers or affiliated businesses, separate with ;<input id="c_linked" placeholder="Previous Co; Affiliated Co" /></label>
@@ -219,9 +222,9 @@
   const v = (n)=>C.getPropertyValue(n).trim();
   const BOARD = {'PRE-CHECK PASS':'var(--green)','CONDITIONAL':'var(--amber)','DECLINE':'var(--red)','ESCALATE':'var(--orange)','HOLD':'var(--hold)'};
   const SEV = {high:'var(--red)',medium:'var(--amber)',low:'var(--muted)'};
-  const CTX_FIELDS = {c_legal:'legal_name',c_state:'entity_state',c_inc:'incorporation_date',c_vertical:'declared_vertical',c_ticket:'avg_ticket',c_volume:'monthly_volume',c_txns:'monthly_txn_count',c_history:'previously_accepted_cards',c_proc:'current_processor',c_mcc:'current_mcc',c_ref:'referral_partner',c_principals:'principals',c_linked:'linked_companies',c_notes:'notes'};
+  const CTX_FIELDS = {c_legal:'legal_name',c_state:'entity_state',c_country:'country',c_address:'address',c_months:'processing_history_months',c_inc:'incorporation_date',c_vertical:'declared_vertical',c_ticket:'avg_ticket',c_volume:'monthly_volume',c_txns:'monthly_txn_count',c_history:'previously_accepted_cards',c_proc:'current_processor',c_mcc:'current_mcc',c_ref:'referral_partner',c_principals:'principals',c_linked:'linked_companies',c_notes:'notes'};
   const store = { get:(k)=>{ try{ return localStorage.getItem(k)||''; }catch(e){ return ''; } }, set:(k,v)=>{ try{ v?localStorage.setItem(k,v):localStorage.removeItem(k); }catch(e){} } };
-  const SCAN_STEPS = ["resolving domain & entity","checking the website is live","comparing application with what is observed","verifying legal entity in registry","screening principals & linked companies","classifying industry / vertical","reading business model & monetization","scanning traffic & geo signals","fingerprinting tech stack","mapping social & app footprint","assessing card-acceptance risk","scoring Corepay / Dispu fit","compiling sources"];
+  const SCAN_STEPS = ["resolving domain & entity","checking the website is live","loading policy pages (footer links and usual paths)","checking Corepay rules and the negative database","comparing application with what is observed","verifying legal entity in registry","screening principals & linked companies","classifying industry / vertical","reading business model & monetization","scanning traffic & geo signals","fingerprinting tech stack","mapping social & app footprint","assessing card-acceptance risk","scoring Corepay / Dispu fit","compiling sources"];
 
   const state = { report:null, source:'estimate', history:[], scanning:false, batch:[], batchRunning:false, batchStop:false, batchSort:'fit' };
 
@@ -255,10 +258,56 @@
   const row = (k,val,mono)=> val? '<div class="row"><span class="k">'+esc(k)+'</span><span class="v'+(mono?' mono':'')+'">'+esc(val)+'</span></div>':'';
   const sevPill = (s)=>{ const c=SEV[s]||'var(--muted)'; return '<span class="sev" style="color:'+c+';border-color:'+c+'">'+esc(String(s||'').toUpperCase()||'—')+'</span>'; };
   const link = (url,text)=> url? '<a href="'+esc(url)+'" target="_blank" rel="noopener" style="color:var(--cyanBright);text-decoration:underline">'+esc(text)+' ↗</a>' : esc(text);
+  // Social entries can arrive as strings or objects (estimate mode, older caches).
+  const socialText = (x)=>{
+    if(x==null) return '';
+    if(typeof x==='string') return /\[object Object\]/.test(x)?'':x.trim();
+    if(typeof x!=='object') return String(x);
+    const pick=(v)=> v==null?'':(typeof v==='object'?pick(v.handle||v.username||v.url||v.link||''):String(v));
+    const plat=pick(x.platform||x.network||x.name||x.type), h=pick(x.handle||x.username), u=pick(x.url||x.link||x.href);
+    const id = h ? (/^https?:/i.test(h)?h:'@'+h.replace(/^@/,'')) : u;
+    return id ? (plat?plat+': '+id:id) : '';
+  };
+  const socialList = (arr)=> (Array.isArray(arr)?arr:arr?[arr]:[]).map(socialText).filter(Boolean);
+  const socialChips = (arr)=>{ const l=socialList(arr); return l.length? chipsC(l,'var(--purple)') : '<span style="color:var(--muted);font-size:12px">none found</span>'; };
+  const RULE = {pass:['var(--green)','PASS'],fail:['var(--red)','FAIL'],review:['var(--amber)','REVIEW'],unknown:['var(--amber)','ASK'],not_run:['var(--amber)','NOT RUN']};
+  const rulesCard = (r)=>{
+    const rs=r.corepay_rules; if(!rs||!rs.length) return '';
+    const bad=rs.some(x=>x.status==='fail'), open=rs.some(x=>x.status!=='pass'&&x.status!=='fail');
+    return '<div style="grid-column:1/-1">'+card('Corepay rules',bad?'var(--red)':open?'var(--amber)':'var(--green)',bad?'KNOCK-OUT':open?'OPEN ITEMS':'ALL PASS',
+      '<table class="mmtab"><thead><tr><th>RULE</th><th>RESULT</th><th>DETAIL</th></tr></thead><tbody>'+rs.map(x=>{ const m=RULE[x.status]||['var(--muted)',String(x.status||'').toUpperCase()];
+        return '<tr><td>'+esc(x.label)+'</td><td><span class="sev" style="color:'+m[0]+';border-color:'+m[0]+'">'+m[1]+'</span></td><td data-l="DETAIL">'+esc(x.message)+'</td></tr>'; }).join('')+'</tbody></table>'+
+      '<p style="margin:12px 0 0;font-size:11.5px;color:var(--muted)">A failed rule holds the file for a human decision. ASK, REVIEW and NOT RUN are added to the conditions — nothing passes on missing data.</p>')+'</div>';
+  };
+  const BASIS = {same_owner:'same owner',same_address:'same address',same_phone:'same phone number',same_entity:'same legal entity',stated_on_site:'stated on the site'};
+  const brandsCard = (r)=>{
+    const bs=r.related_brands; if(!bs||!bs.length) return '';
+    return '<div style="grid-column:1/-1">'+card('Sister brands','var(--amber)',bs.length+' FOUND',
+      bs.map(b=>'<div class="subj"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:4px">'+
+        '<span style="font-weight:700;font-size:14px">'+esc(b.name||b.domain)+'</span>'+(b.domain?'<span style="font-family:var(--mono);font-size:12px;color:var(--cyanBright)">'+esc(b.domain)+'</span>':'')+
+        '<span class="sev" style="color:var(--amber);border-color:var(--amber)">'+esc((BASIS[b.link_basis]||b.link_basis||'').toUpperCase())+'</span>'+
+        (b.verified?'':'<span style="color:var(--muted);font-size:11px">unverified — no source link</span>')+'</div>'+
+        '<div style="font-size:13px;line-height:1.5">'+(b.url?link(b.url,b.evidence||'source'):esc(b.evidence||''))+(b.linked_from_site?' <span style="color:var(--muted);font-size:11px">(linked from the merchant’s own site)</span>':'')+'</div></div>').join('')+
+      '<p style="margin:12px 0 0;font-size:11.5px;color:var(--muted)">Underwrite as a group. Each brand was also checked against the negative database.</p>')+'</div>';
+  };
+  const POL = {found:['var(--green)','✓'],check_manually:['var(--amber)','?'],not_loaded:['var(--muted)','✕']};
+  const policyHtml = (s)=>{
+    const d=s.policy_detail;
+    if(!d||!Object.keys(d).length){
+      const pol=s.policies||{};
+      return Object.keys(pol).length ? '<div class="chips">'+Object.keys(pol).map(k=> pol[k]
+        ? '<span style="color:var(--green)"><a href="'+esc(pol[k])+'" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">✓ '+esc(k)+'</a></span>'
+        : '<span style="color:var(--muted)">✕ '+esc(k)+'</span>').join('')+'</div>' : '<span style="color:var(--muted);font-size:12px">Not checked — page content unavailable.</span>';
+    }
+    return '<ul class="bul">'+Object.keys(d).map(k=>{ const x=d[k]||{}; const m=POL[x.state]||POL.not_loaded;
+      const label='<span style="font-family:var(--mono);font-size:12px">'+esc(k)+'</span>';
+      return '<li><b style="color:'+m[0]+';font-size:12px;margin-top:2px">'+m[1]+'</b><span>'+(x.found&&x.url?'<a href="'+esc(x.url)+'" target="_blank" rel="noopener" style="color:var(--green);text-decoration:none">'+label+' ↗</a>':label)+
+        ' <span style="color:var(--muted);font-size:12px">'+esc(x.found?x.reason:(x.state==='check_manually'?'check by hand — ':'not found — ')+(x.reason||''))+'</span></span></li>'; }).join('')+'</ul>';
+  };
   const advFlags = (arr)=>{
     if(!arr||!arr.length) return '<span style="color:var(--muted);font-size:12px">None tied to this merchant, its principals or linked companies.</span>';
     return '<ul class="bul">'+arr.map(f=>{ const claim=(f&&f.claim)||f; const url=f&&f.url; const col=SEV[f&&f.severity]||'var(--amber)';
-      const noSrc = f && f.url_verified===false ? ' <span style="color:var(--muted);font-size:11px">(no verified source link)</span>' : '';
+      const noSrc = f && f.deterministic ? ' <span style="color:var(--muted);font-size:11px">(Deal Desk check)</span>' : f && f.url_verified===false ? ' <span style="color:var(--muted);font-size:11px">(no verified source link)</span>' : '';
       return '<li><b style="color:'+col+'">●</b><span>'+link(url,claim)+noSrc+'</span></li>'; }).join('')+'</ul>';
   };
   const srcList = (arr)=>{
@@ -300,10 +349,8 @@
   const siteCard = (r)=>{
     const s=r.site_check; if(!s) return '';
     const col=SITE_OK[s.status]||'var(--red)';
-    const pol=s.policies||{};
-    const polHtml = Object.keys(pol).length ? '<div class="chips">'+Object.keys(pol).map(k=> pol[k]
-        ? '<span style="color:var(--green)"><a href="'+esc(pol[k])+'" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">✓ '+esc(k)+'</a></span>'
-        : '<span style="color:var(--muted)">✕ '+esc(k)+'</span>').join('')+'</div>' : '<span style="color:var(--muted);font-size:12px">Not checked — page content unavailable.</span>';
+    const polHtml = s.policies_checked===false ? '<span style="color:var(--muted);font-size:12px">Not checked — the site is not live or its content could not be read.</span>' : policyHtml(s);
+    const ph=s.phone||{};
     const sig=s.signals||{};
     const sigKeys=Object.keys(sig).sort((x,y)=>(sig[y].score||0)-(sig[x].score||0));
     const sigHtml = sigKeys.length ? '<ul class="bul">'+sigKeys.map(k=>{ const v=sig[k]; const terms=(v.strong||[]).concat(v.weak||[]).slice(0,5).join(', ');
@@ -314,7 +361,10 @@
       (s.evidence?'<div class="row"><span class="k">evidence</span><span class="v" style="color:'+col+'">“'+esc(s.evidence)+'”</span></div>':'')+
       row('platform',s.platform)+row('pages read',s.pages_scanned!=null?String(s.pages_scanned):'',1)+
       (s.redirect_off_domain?'<div class="row"><span class="k">redirect</span><span class="v" style="color:var(--amber)">Redirects to another domain</span></div>':'')+
-      '<div class="grp"><div class="gl">POLICY LINKS ON HOMEPAGE</div>'+polHtml+'</div>'+
+      (ph.phone_led?'<div class="row"><span class="k">phone sales</span><span class="v" style="color:var(--amber)">Phone-led selling'+((ph.toll_free_numbers||[]).length?' · toll-free '+esc(ph.toll_free_numbers.join(', ')):'')+'</span></div>':'')+
+      ((s.operators||[]).length?row('operator',s.operators.join(' · ')):'')+
+      ((s.registered_agent_addresses||[]).length?'<div class="row"><span class="k">address</span><span class="v" style="color:var(--amber)">'+esc(s.registered_agent_addresses.map(a=>a.address).join(' · '))+' — known registered-agent address</span></div>':'')+
+      '<div class="grp"><div class="gl">POLICY PAGES — FOUND ONLY IF THE PAGE LOADS</div>'+polHtml+'</div>'+
       '<div class="grp"><div class="gl">CONTENT SIGNALS</div>'+sigHtml+'</div>');
   };
   const entityCard = (r)=>{
@@ -323,7 +373,8 @@
     const officers=(e.officers||[]).map(o=> typeof o==='string'?o:[o.name,o.position].filter(Boolean).join(' · '));
     return card('Legal entity',col,ok?'VERIFIED':'NOT VERIFIED',
       row('legal name',e.legal_name)+row('registry id',e.registry_id,1)+row('jurisdiction',e.jurisdiction,1)+row('status',e.status)+row('formed',e.formation_date,1)+
-      (e.registered_address_type&&e.registered_address_type!=='unknown'?'<div class="row"><span class="k">address type</span><span class="v" style="color:'+(e.registered_address_type==='residential'||e.registered_address_type==='virtual_office'?'var(--amber)':'var(--ink)')+'">'+esc(e.registered_address_type.replace(/_/g,' '))+'</span></div>':'')+
+      (r.ages&&r.ages.entity?row('entity age',r.ages.entity.label+' as of '+r.ages.as_of+(r.ages.entity.under_6_months?' — under 6 months':''),1):'')+row('reg. address',e.registered_address)+
+      (e.registered_address_type&&e.registered_address_type!=='unknown'?'<div class="row"><span class="k">address type</span><span class="v" style="color:'+(e.registered_address_type==='residential'||e.registered_address_type==='virtual_office'||e.registered_address_type==='registered_agent'?'var(--amber)':'var(--ink)')+'">'+esc(e.registered_address_type.replace(/_/g,' '))+'</span></div>':'')+
       row('source',e.source)+
       (officers.length?'<div class="grp"><div class="gl">OFFICERS / MANAGERS</div>'+chipsC(officers,'var(--ink)')+'</div>':'')+
       (e.source_url?'<div class="grp" style="font-size:13px">'+link(e.source_url,'Open registry record')+'</div>':'')+
@@ -368,7 +419,7 @@
   const observationsCard = (r)=>{
     const obs=r.risk_observations; if(!obs||!obs.length) return '';
     return '<div style="grid-column:1/-1">'+card('Structural risk observations','var(--amber)',obs.length+' OBSERVED',
-      '<p style="margin:0 0 10px;font-size:12px;color:var(--muted)">About the merchant\u2019s own setup — not third-party adverse media.</p>'+advFlags(obs.map(function(f){return {claim:f.claim,url:f.url,severity:f.severity};})))+'</div>';
+      '<p style="margin:0 0 10px;font-size:12px;color:var(--muted)">About the merchant\u2019s own setup — not third-party adverse media.</p>'+advFlags(obs.map(function(f){return {claim:f.claim,url:f.url,severity:f.severity,deterministic:f.deterministic};})))+'</div>';
   };
   const confidenceHtml = (r)=>{
     if(!r.confidence) return '';
@@ -387,6 +438,8 @@
       '</div>'+
       (b.rationale?'<p style="margin:0 0 12px;font-size:13px;line-height:1.55">'+esc(b.rationale)+'</p>':'')+
       ((b.conditions&&b.conditions.length)?'<div class="gl" style="color:'+col+'">CONDITIONS</div>'+bullets(b.conditions,col):'')+
+      (b.reserve_terms?'<div class="grp"><div class="gl">RESERVE &amp; CAP — FROM THE VERTICAL GUIDELINE ONLY</div>'+(b.reserve_terms.length? '<ul class="bul">'+b.reserve_terms.map(t=>'<li><b style="color:'+(t.ratified?'var(--green)':'var(--amber)')+'">●</b><span><span class="srcbadge" style="color:'+(t.ratified?'var(--green)':'var(--amber)')+';border-color:'+(t.ratified?'var(--green)':'var(--amber)')+'">'+esc(t.ratified?'COREPAY GUIDELINE':'DRAFT PACK')+'</span> <b>'+esc(t.label)+':</b> '+esc(t.text)+'</span></li>').join('')+'</ul>' : '<span style="color:var(--muted);font-size:12.5px">No vertical guideline matched — reserve and cap to be set by Underwriting.</span>')+'</div>':'')+
+      ((b.draft_suggestions&&b.draft_suggestions.length)?'<div class="grp"><div class="gl" style="color:var(--muted)">MODEL SUGGESTIONS — DRAFT, NOT COREPAY TERMS</div>'+bullets(b.draft_suggestions.map(x=>String(x).replace(/^DRAFT — model suggestion, not a Corepay guideline: /,'')),'var(--muted)')+'</div>':'')+
       (b.routing_note?'<div style="margin-top:14px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><div class="gl">ROUTING NOTE &rarr; UNDERWRITING</div><button class="tbtn" onclick="window.MI.note()" id="noteBtn">⧉ copy note</button></div>'+
         '<pre style="margin:0;white-space:pre-wrap;font-family:var(--mono);font-size:12px;line-height:1.5;color:var(--ink);background:var(--canvas);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto">'+esc(b.routing_note)+'</pre></div>':'')+
     '</div>';
@@ -401,7 +454,7 @@
     const live = state.source==='live';
 
     let usedHtml = '';
-    if(used){ usedHtml = '<span style="font-family:var(--mono);font-size:10px;color:var(--muted)">'+['similarweb','builtwith','hunter','site_check','opencorporates','claude'].filter(k=>k in used).map(k=>'<span style="color:'+(used[k]?'#22C55E':'#8AA0BE')+';margin-right:8px">'+(used[k]?'✓':'·')+' '+k.replace('_',' ')+'</span>').join('')+'</span>'; }
+    if(used){ usedHtml = '<span style="font-family:var(--mono);font-size:10px;color:var(--muted)">'+['similarweb','free_rank','builtwith','hunter','site_check','opencorporates','negative_db','claude'].filter(k=>k in used).map(k=>'<span style="color:'+(used[k]?'#22C55E':'#8AA0BE')+';margin-right:8px">'+(used[k]?'✓':'·')+' '+k.replace(/_/g,' ')+'</span>').join('')+'</span>'; }
 
     $('out').innerHTML =
       '<div style="margin-top:22px">'+
@@ -441,17 +494,20 @@
           card('Business model','var(--cyanBright)','',
             row('type',r.business_model&&r.business_model.type,1)+row('monetization',r.business_model&&r.business_model.monetization)+
             '<div class="grp"><div class="gl">PRODUCTS</div>'+chips(r.business_model&&r.business_model.products)+'</div>')+
-          card('Website & traffic intel','var(--cyan)',live?'SIMILARWEB':'ESTIMATED',
+          card('Website & traffic intel','var(--cyan)',live?String((r.web_intel&&r.web_intel.traffic_source)||'SIMILARWEB').toUpperCase():'ESTIMATED',
             row('traffic',r.web_intel&&r.web_intel.traffic_tier,1)+row('visits/mo',r.web_intel&&r.web_intel.monthly_visits_estimate,1)+
+            (r.web_intel&&r.web_intel.rank!=null?row('rank','#'+Number(r.web_intel.rank).toLocaleString('en-US')+' ('+(r.web_intel.rank_source||'')+')',1):'')+
+            (r.web_intel&&r.web_intel.similarweb_status&&!/returned visits/.test(r.web_intel.similarweb_status)?'<div class="row"><span class="k">similarweb</span><span class="v" style="color:var(--amber);font-size:12px">'+esc(r.web_intel.similarweb_status)+'</span></div>':'')+
+            ((r.web_intel&&r.web_intel.fallback_notes||[]).length?row('free source',r.web_intel.fallback_notes.join(' · ')):'')+
             '<div class="grp"><div class="gl">TOP GEOGRAPHIES</div>'+chips(r.web_intel&&r.web_intel.top_geographies)+'</div>'+
             '<div class="grp"><div class="gl">TRAFFIC CHANNELS</div>'+chipsC(r.web_intel&&r.web_intel.primary_channels,'var(--cyanBright)')+'</div>'+
             '<div class="grp"><div class="gl">TECH SIGNALS'+(live?' · BUILTWITH':'')+'</div>'+chipsC(r.web_intel&&r.web_intel.tech_signals,'var(--muted)')+'</div>'+
             (r.web_intel&&r.web_intel.notable?'<p class="summary" style="color:var(--muted);font-size:12px">'+esc(r.web_intel.notable)+'</p>':''))+
           card('Digital footprint','var(--purple)','',
-            '<div class="grp" style="margin-top:0"><div class="gl">SOCIAL</div>'+chipsC(r.digital_presence&&r.digital_presence.social,'var(--purple)')+'</div>'+
+            '<div class="grp" style="margin-top:0"><div class="gl">SOCIAL</div>'+socialChips(r.digital_presence&&r.digital_presence.social)+'</div>'+
             row('apps',r.digital_presence&&r.digital_presence.app_presence))+
           card('Domain & infrastructure','var(--cyanBright)',live?'DNS / WHOIS':'',
-            row('domain age',r.infrastructure&&r.infrastructure.domain_age,1)+
+            row('domain age',r.infrastructure&&r.infrastructure.domain_age,1)+(r.ages?row('as of',r.ages.as_of,1):'')+
             row('registrar',r.infrastructure&&r.infrastructure.registrar)+
             row('dns',r.infrastructure&&r.infrastructure.dns_provider)+
             row('email',r.infrastructure&&r.infrastructure.email_provider)+
@@ -468,7 +524,9 @@
               '<div class="grp"><div class="gl">VERTICAL FLAGS</div>'+chipsC(r.payment_risk&&r.payment_risk.vertical_flags,rm.c)+'</div></div>'+
               '<div><div class="gl">RATIONALE</div><p style="margin:0;font-size:13px;line-height:1.55">'+esc(r.payment_risk&&r.payment_risk.rationale||'')+'</p></div>'+
             '</div>')+'</div>'+
+          rulesCard(r)+
           verticalCard(r)+
+          brandsCard(r)+
           screeningCard(r)+
           observationsCard(r)+
           '<div style="grid-column:1/-1">'+card('Adverse media / compliance scan',(r.adverse_media&&r.adverse_media.flags&&r.adverse_media.flags.length?'var(--red)':'var(--green)'),(r.adverse_media&&r.adverse_media.flags&&r.adverse_media.flags.length?'FLAGS FOUND':'CLEAR'),
@@ -517,11 +575,16 @@
         '<div style="font-size:13px;margin-top:4px;line-height:1.55">'+esc(r.boardability.rationale||'')+'</div>'+
         ((r.boardability.conditions&&r.boardability.conditions.length)?'<div style="font-size:13px;margin-top:4px"><b>Conditions:</b> '+list(r.boardability.conditions)+'</div>':'')+
         (r.boardability.routing_note?'<div style="margin-top:6px;font-family:var(--mono);font-size:11px;white-space:pre-wrap;background:#f4f6fa;border:1px solid #ccd;border-radius:6px;padding:8px">'+esc(r.boardability.routing_note)+'</div>':''):'')+
+      ((r.boardability&&r.boardability.draft_suggestions&&r.boardability.draft_suggestions.length)?'<div style="font-size:12px;margin-top:6px;color:#667"><b>Model suggestions (draft, not Corepay terms):</b> '+list(r.boardability.draft_suggestions.map(function(x){return String(x).replace(/^DRAFT — model suggestion, not a Corepay guideline: /,'');}))+'</div>':'')+
+      ((r.corepay_rules&&r.corepay_rules.length)?'<div class="sec">Corepay rules</div>'+r.corepay_rules.map(function(x){return '<div style="font-size:12.5px;line-height:1.5"><b>'+esc((RULE[x.status]||['',x.status])[1])+' — '+esc(x.label)+':</b> '+esc(x.message)+'</div>';}).join(''):'')+
       ((r.gates&&r.gates.length)?'<div class="sec">Deal Desk gates</div>'+r.gates.map(function(g){return '<div style="font-size:13px;line-height:1.5"><b>'+(g.level==='blocking'?'BLOCKING':'REQUIRED')+':</b> '+esc(g.message)+'</div>';}).join(''):'')+
       (r.application?'<div class="sec">Declared vs observed</div>'+
         '<div class="meta">Declared: '+esc([r.application.declared_vertical, r.application.monthly_volume!=null&&money(r.application.monthly_volume)+'/mo', r.application.monthly_txn_count!=null&&r.application.monthly_txn_count+' txns', r.application.avg_ticket!=null&&money(r.application.avg_ticket)+' AOV', (r.application.principals||[]).length&&'Principals: '+r.application.principals.join(', '), r.application.referral_partner&&'Referred by '+r.application.referral_partner].filter(Boolean).join(' · '))+'</div>'+
         (((r.consistency&&r.consistency.mismatches)||[]).length? r.consistency.mismatches.map(function(x){return '<div style="font-size:12.5px;margin-top:4px;line-height:1.45"><b>'+esc(String(x.field).replace(/_/g,' '))+' ('+esc(x.severity)+'):</b> declared '+esc(x.declared)+' — observed '+esc(x.observed)+'</div>';}).join('') : '<div style="font-size:13px">No inconsistencies found.</div>'):'')+
-      (r.site_check?'<div class="sec">Website check</div><div class="meta">Status: '+esc(r.site_check.status)+(r.site_check.http_status!=null?' · HTTP '+esc(r.site_check.http_status):'')+(r.site_check.platform?' · '+esc(r.site_check.platform):'')+(r.site_check.evidence?' · “'+esc(r.site_check.evidence)+'”':'')+'</div>':'')+
+      (r.site_check?'<div class="sec">Website check</div><div class="meta">Status: '+esc(r.site_check.status)+(r.site_check.http_status!=null?' · HTTP '+esc(r.site_check.http_status):'')+(r.site_check.platform?' · '+esc(r.site_check.platform):'')+(r.site_check.evidence?' · “'+esc(r.site_check.evidence)+'”':'')+'</div>'+
+        (r.site_check.policy_detail&&Object.keys(r.site_check.policy_detail).length?'<div style="font-size:12.5px;margin-top:4px">Policy pages (found only if the page loads): '+Object.keys(r.site_check.policy_detail).map(function(k){var x=r.site_check.policy_detail[k];return esc(k)+' '+(x.found?'✓':x.state==='check_manually'?'? ('+esc(x.reason)+')':'✕ ('+esc(x.reason)+')');}).join(' · ')+'</div>':'')+
+        (r.site_check.phone&&r.site_check.phone.phone_led?'<div style="font-size:12.5px;margin-top:4px">Phone-led selling'+((r.site_check.phone.toll_free_numbers||[]).length?' · toll-free '+esc(r.site_check.phone.toll_free_numbers.join(', ')):'')+'</div>':''):'')+
+      ((r.related_brands&&r.related_brands.length)?'<div class="sec">Sister brands</div>'+r.related_brands.map(function(b){return '<div style="font-size:12.5px;line-height:1.5"><b>'+esc(b.name||b.domain)+'</b>'+(b.domain?' ('+esc(b.domain)+')':'')+' — '+esc(BASIS[b.link_basis]||b.link_basis)+': '+esc(b.evidence||'')+(b.verified?'':' [unverified]')+'</div>';}).join(''):'')+
       (r.entity_verification?'<div class="sec">Legal entity</div><div class="meta">'+(r.entity_verification.verified?'Verified':'Not verified')+(r.entity_verification.legal_name?' · '+esc(r.entity_verification.legal_name):'')+(r.entity_verification.registry_id?' · '+esc(r.entity_verification.registry_id):'')+(r.entity_verification.formation_date?' · formed '+esc(r.entity_verification.formation_date):'')+(r.entity_verification.status?' · '+esc(r.entity_verification.status):'')+'</div>'+
         ((r.entity_verification.officers||[]).length?'<div style="font-size:13px;margin-top:4px">Officers: '+list(r.entity_verification.officers.map(function(o){return typeof o==='string'?o:o.name;}))+'</div>':''):'')+
       ((r.principal_screening&&r.principal_screening.length)?'<div class="sec">Principal &amp; linked-company screening</div>'+r.principal_screening.map(function(x){return '<div style="font-size:13px;margin-top:4px;line-height:1.5"><b>'+esc(x.subject)+'</b> ('+(x.type==='linked_company'?'linked company':'principal')+'): '+((x.findings||[]).length? x.findings.map(function(f){return esc(f.claim)+' ['+esc(f.severity)+']';}).join('; ') : 'nothing found')+'</div>';}).join(''):'')+
@@ -529,8 +592,9 @@
       '<div class="meta" style="margin-top:6px">Industry: '+esc(r.company&&r.company.industry||'—')+' · HQ: '+esc(r.company&&r.company.hq||'—')+' · Founded: '+esc(r.company&&r.company.founded||'—')+' · Headcount: '+esc(r.company&&r.company.employees_estimate||'—')+'</div>'+
       '<div class="sec">Business model</div><div class="meta">Type: '+esc(r.business_model&&r.business_model.type||'—')+' · Monetization: '+esc(r.business_model&&r.business_model.monetization||'—')+'</div>'+
       '<div style="font-size:13px;margin-top:4px">Products: '+list(r.business_model&&r.business_model.products)+'</div>'+
-      '<div class="sec">Website &amp; traffic intel'+(state.source==='live'?' (SimilarWeb / BuiltWith)':' (estimated)')+'</div>'+
-      '<div class="meta">Traffic: '+esc(r.web_intel&&r.web_intel.traffic_tier||'—')+' · Visits/mo: '+esc(r.web_intel&&r.web_intel.monthly_visits_estimate||'—')+'</div>'+
+      '<div class="sec">Website &amp; traffic intel'+(state.source==='live'?'':' (estimated)')+'</div>'+
+      '<div class="meta">Traffic: '+esc(r.web_intel&&r.web_intel.traffic_tier||'—')+' · Visits/mo: '+esc(r.web_intel&&r.web_intel.monthly_visits_estimate||'—')+(r.web_intel&&r.web_intel.traffic_source?' · Source: '+esc(r.web_intel.traffic_source):'')+'</div>'+
+      (r.web_intel&&r.web_intel.similarweb_status&&!/returned visits/.test(r.web_intel.similarweb_status)?'<div class="meta">'+esc(r.web_intel.similarweb_status)+'</div>':'')+
       '<div style="font-size:13px;margin-top:4px">Geographies: '+list(r.web_intel&&r.web_intel.top_geographies)+'</div>'+
       '<div style="font-size:13px">Channels: '+list(r.web_intel&&r.web_intel.primary_channels)+'</div>'+
       '<div style="font-size:13px">Tech: '+list(r.web_intel&&r.web_intel.tech_signals)+'</div>'+
@@ -554,7 +618,7 @@
       '<div style="font-size:13px;margin-top:4px"><b>Watchouts:</b> '+list(r.corepay_fit&&r.corepay_fit.watchouts)+'</div>'+
       '<div class="sec">Outreach</div><div style="font-size:13px;line-height:1.55">'+esc(r.outreach&&r.outreach.angle||'')+'</div>'+
       '<div style="font-size:13px;margin-top:4px">Contacts: '+list(r.outreach&&r.outreach.possible_contacts)+'</div>'+
-      '<div style="font-size:13px;margin-top:4px">Social: '+list(r.digital_presence&&r.digital_presence.social)+'</div>'+
+      '<div style="font-size:13px;margin-top:4px">Social: '+(socialList(r.digital_presence&&r.digital_presence.social).map(esc).join(' · ')||'none found')+'</div>'+
       '<div style="margin-top:16px;padding-top:8px;border-top:1px solid #ccd;font-family:var(--mono);font-size:10px;color:#778">Sources: '+list(r.sources)+' · Confidence: '+esc(String(r.confidence||'').toUpperCase())+(r.confidence_detail&&typeof r.confidence_detail.score==='number'?' ('+r.confidence_detail.score+'/100)':'')+'</div>'+
       ((r.confidence_detail&&r.confidence_detail.reasons&&r.confidence_detail.reasons.length)?'<div style="font-family:var(--mono);font-size:10px;color:#778;margin-top:4px">Confidence reduced by: '+list(r.confidence_detail.reasons)+'</div>':'');
   }
@@ -566,18 +630,21 @@
     const c=r.company||{},b=r.business_model||{},w=r.web_intel||{},d=r.digital_presence||{},p=r.payment_risk||{},f=r.corepay_fit||{},o=r.outreach||{};
     push('Company','Name',c.name);push('Company','Domain',c.domain);push('Company','Industry',c.industry);push('Company','HQ',c.hq);push('Company','Founded',c.founded);push('Company','Headcount',c.employees_estimate);push('Company','Summary',c.summary);
     push('Business model','Type',b.type);push('Business model','Monetization',b.monetization);push('Business model','Products',b.products);
-    push('Web intel','Traffic tier',w.traffic_tier);push('Web intel','Visits/mo',w.monthly_visits_estimate);push('Web intel','Top geographies',w.top_geographies);push('Web intel','Channels',w.primary_channels);push('Web intel','Tech signals',w.tech_signals);push('Web intel','Notable',w.notable);
-    push('Digital','Social',d.social);push('Digital','Apps',d.app_presence);
+    push('Web intel','Traffic tier',w.traffic_tier);push('Web intel','Visits/mo',w.monthly_visits_estimate);push('Web intel','Top geographies',w.top_geographies);push('Web intel','Channels',w.primary_channels);push('Web intel','Tech signals',w.tech_signals);push('Web intel','Notable',w.notable);push('Web intel','Traffic source',w.traffic_source);push('Web intel','Rank',w.rank);push('Web intel','SimilarWeb status',w.similarweb_status);push('Web intel','Free source notes',w.fallback_notes);
+    push('Digital','Social',socialList(d.social).length?socialList(d.social):'none found');push('Digital','Apps',d.app_presence);
     var inf=r.infrastructure||{};push('Infrastructure','Domain age',inf.domain_age);push('Infrastructure','Registrar',inf.registrar);push('Infrastructure','DNS',inf.dns_provider);push('Infrastructure','Email',inf.email_provider);push('Infrastructure','Hosting',inf.hosting);push('Infrastructure','CDN',inf.cdn);push('Infrastructure','SSL issuer',inf.ssl_issuer);push('Infrastructure','SSL expiry',inf.ssl_expiry);push('Infrastructure','SPF',inf.spf);
     var am=r.adverse_media||{};push('Adverse media','Flags',(am.flags||[]).map(function(f){return f&&f.claim?(f.claim+(f.url?' ('+f.url+')':'')):f;}));push('Adverse media','Summary',am.summary);push('Adverse media','Regulatory',am.regulatory);push('Adverse media','Sources',(am.sources||[]).map(function(s){return s.url;}));
-    var bd=r.boardability||{};push('Boardability','Verdict',bd.verdict);push('Boardability','Rationale',bd.rationale);push('Boardability','Conditions',bd.conditions);push('Boardability','Routing note',bd.routing_note);
+    var bd=r.boardability||{};push('Boardability','Verdict',bd.verdict);push('Boardability','Rationale',bd.rationale);push('Boardability','Conditions',bd.conditions);push('Boardability','Routing note',bd.routing_note);push('Boardability','Reserve terms (guideline)',(bd.reserve_terms||[]).map(function(t){return (t.ratified?'':'[DRAFT PACK] ')+t.label+': '+t.text;}));push('Boardability','Model suggestions (draft)',bd.draft_suggestions);
+    (r.corepay_rules||[]).forEach(function(x){ push('Corepay rules',x.label,String(x.status).toUpperCase()+': '+x.message); });
+    (r.related_brands||[]).forEach(function(b){ push('Sister brands',b.name||b.domain,(b.domain||'')+' | '+(b.link_basis||'')+' | '+(b.evidence||'')+(b.url?' ('+b.url+')':'')+(b.verified?'':' [unverified]')); });
+    if(r.ages){ if(r.ages.domain) push('Ages','Domain',r.ages.domain.label+' (registered '+r.ages.domain.date+')'); if(r.ages.entity) push('Ages','Entity',r.ages.entity.label+' (formed '+r.ages.entity.date+', '+r.ages.entity.basis+')'); push('Ages','As of',r.ages.as_of); }
     push('Payment risk','Classification',p.classification);push('Payment risk','MCC guess',p.mcc_guess);push('Payment risk','Vertical flags',p.vertical_flags);push('Payment risk','Chargeback risk',p.chargeback_risk);push('Payment risk','Rationale',p.rationale);
     push('Corepay fit','Score',f.score);push('Corepay fit','Verdict',f.verdict);push('Corepay fit','Reasons',f.reasons);push('Corepay fit','Watchouts',f.watchouts);
     push('Outreach','Angle',o.angle);push('Outreach','Contacts',o.possible_contacts);
     (r.gates||[]).forEach(function(g){ push('Gates',g.code,(g.level==='blocking'?'BLOCKING: ':'REQUIRED: ')+g.message); });
     var ap=r.application||null; if(ap){ push('Application','Declared business',ap.declared_vertical);push('Application','Legal entity',ap.legal_name);push('Application','State',ap.entity_state);push('Application','Monthly volume',ap.monthly_volume);push('Application','Monthly transactions',ap.monthly_txn_count);push('Application','Avg ticket',ap.avg_ticket);push('Application','Principals',ap.principals);push('Application','Linked companies',ap.linked_companies);push('Application','Referred by',ap.referral_partner); }
     ((r.consistency&&r.consistency.mismatches)||[]).forEach(function(x){ push('Declared vs observed',x.field+' ('+x.severity+')','declared: '+x.declared+' | observed: '+x.observed+(x.note?' | '+x.note:'')); });
-    var sc=r.site_check; if(sc){ push('Website check','Status',sc.status);push('Website check','HTTP',sc.http_status);push('Website check','Evidence',sc.evidence);push('Website check','Platform',sc.platform); }
+    var sc=r.site_check; if(sc){ push('Website check','Status',sc.status);push('Website check','HTTP',sc.http_status);push('Website check','Evidence',sc.evidence);push('Website check','Platform',sc.platform); Object.keys(sc.policy_detail||{}).forEach(function(k){var x=sc.policy_detail[k];push('Policy pages',k,(x.found?'FOUND: '+(x.url||''):(x.state==='check_manually'?'CHECK BY HAND':'NOT FOUND'))+' — '+(x.reason||''));}); if(sc.phone&&sc.phone.phone_led) push('Website check','Phone-led selling',(sc.phone.evidence||[]).join(' | ')); push('Website check','Registered-agent address',(sc.registered_agent_addresses||[]).map(function(a){return a.address;})); }
     var ev=r.entity_verification; if(ev){ push('Legal entity','Verified',ev.verified?'yes':'no');push('Legal entity','Legal name',ev.legal_name);push('Legal entity','Registry ID',ev.registry_id);push('Legal entity','Status',ev.status);push('Legal entity','Formed',ev.formation_date);push('Legal entity','Officers',(ev.officers||[]).map(function(o){return typeof o==='string'?o:o.name;}));push('Legal entity','Source',ev.source_url||ev.source); }
     (r.vertical_requirements||[]).forEach(function(v){ push('Vertical requirements',v.label+' ('+v.source+')',(v.reserve?'RESERVE/TERMS: '+v.reserve+' | ':'')+v.items.join(' | ')); });
     (r.risk_observations||[]).forEach(function(f,i){ push('Structural risk','Observation '+(i+1),(f&&f.claim)||f); });
@@ -658,7 +725,7 @@
     $('gear').classList.toggle('on', !!base);
     store.set('mi.apiBase',base); store.set('mi.ddToken',$('ddToken').value.trim());
     $('disc').textContent = base
-      ? 'Live mode: the website is checked directly; traffic & tech from SimilarWeb / BuiltWith; contacts from Hunter; entity, screening, risk & fit from Claude with Deal Desk rules applied on top.'
+      ? 'Live mode: the website and its policy pages are fetched directly; traffic from SimilarWeb, or a free Tranco / Cloudflare Radar rank when SimilarWeb has nothing; contacts from Hunter; entity, screening, risk & fit from Claude with Deal Desk and Corepay rules applied on top. Reserve and cap come from the vertical guideline only.'
       : 'Estimate mode: traffic / headcount / tech are AI-estimated tiers from public signals — not metered panel data. Add your backend URL via ⚙ for live SimilarWeb / BuiltWith / Hunter data.';
   }
 
