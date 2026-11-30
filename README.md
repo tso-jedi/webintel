@@ -1,4 +1,4 @@
-# Merchant Intel — backend (Deal Desk v3.2)
+# Merchant Intel — backend (Deal Desk v3.2.1)
 
 Pulls **real** website/lead data and hands it to the Deal Desk frontend. Vendors and
 direct checks supply the facts; Claude supplies the judgment layer (card-acceptance
@@ -18,6 +18,23 @@ risk, Corepay/Dispu fit, business model, adverse media). **Deterministic rules i
 
 Every source degrades gracefully — a missing key or failed call drops that section, the
 rest still returns, and `_meta.sources_used` reports what actually returned data.
+
+## What changed in v3.2.1
+
+Four fixes from the first live scan on v3.2 (travelagentforyou.com, 30 Nov 2026).
+
+1. **JavaScript-rendered sites are reported as unread, not as missing policies.** When the homepage
+   answers with almost no text, `site_check.content_readable` is false, every unconfirmed policy shows
+   "check by hand", a major `SITE_UNVERIFIED` gate is raised and confidence drops 15. Meta tags, JSON-LD
+   and `tel:` links are still read, so a phone number or address in them is picked up. The tool does not
+   run a browser; a person still has to open such a site.
+2. **Nominee-director rule recognises state names.** "Wyoming" or a US address now counts as a US file,
+   not only "WY". An entity with no owner, manager or director on the public record is itself a signal.
+3. **Screening gaps are not adverse media.** Only something a third party said or did is folded into
+   `adverse_media.flags`. "No owners published" goes to structural observations, and the merchant's own
+   entity is no longer screened as a "linked company".
+4. **A trade-name filing does not verify the entity.** It is shown as NOT VERIFIED with the filing date,
+   and no formation date or entity age is derived from it.
 
 ## What changed in v3.2
 
@@ -210,7 +227,7 @@ already renders: gates and mismatches lead `boardability.conditions`,
 | `server.js` | HTTP layer, vendor calls, website check, the Claude prompt |
 | `checks.js` | Deterministic rules — gates, mismatches, filters, guards. The model cannot override these |
 | `verticals.js` | **Corepay's underwriting guidelines as data. Edit this when a guideline changes** |
-| `checks.test.js` | 35 tests, including replays of the Inspire 2 Shine, boppythots and travelagentforyou scans |
+| `checks.test.js` | 39 tests, including replays of the Inspire 2 Shine, boppythots and travelagentforyou scans |
 | `merchant-intel.html` | The Deal Desk front end |
 
 ## Setup

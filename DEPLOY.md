@@ -105,3 +105,10 @@ upload and watch the Render deploy log.
   bottom of `verticals.js`.
 - Registered-agent addresses: `REGISTERED_AGENT_ADDRESSES` in `checks.js` — one line per address,
   lower case, abbreviated (`30 n gould st`, city `sheridan`).
+
+## Updating to v3.2.1
+
+Upload `server.js`, `checks.js`, `verticals.js`, `checks.test.js`, `package.json`, `README.md`,
+`DEPLOY.md` and `merchant-intel.html`, commit to `main`, and confirm `…/api/health` reports
+`"version":"3.2.1"`. Replace your local `merchant-intel.html`. No environment variables change.
+Scans are cached for 24 hours: use "Scan again, skip cache" to re-run a domain scanned on v3.2.

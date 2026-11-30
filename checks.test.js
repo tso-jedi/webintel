@@ -14,6 +14,7 @@ import {
   ageInfo, buildAges, checkAgeClaim, scrubAgeClaims, scrubAgeProse, ageObservations, socialToText, hunterSocial, socialFromLinks, mergeSocial,
   policyCandidates, judgePolicyPage, fillPolicyFromSections, extractLinks, phoneSelling, tollFreeNumbers, matchAgentAddress,
   cleanRelatedBrands, splitReserveConditions, similarwebReason, rankTier, parseNegativeDb, matchNegativeDb,
+  isAdverseClaim, splitSelfScreening, embeddedText, markUnreadablePolicies, foldScreeningIntoFlags,
 } from "./checks.js";
 import { detectPacks, buildVerticalRequirements, checkProhibited, isStartupFile, settleTravelMcc, evaluateCorepayRules } from "./verticals.js";
 
@@ -611,6 +612,70 @@ test("negative database: JSON or CSV, matched on domain, name, brand or principa
   assert.equal(parseNegativeDb('[{"name":"A Ltd","domains":["a.com"]}]').length, 1);
 });
 
+// ---------------------------------------------------------------------------
+// v3.2.1 — from the first live travelagentforyou.com scan on v3.2
+// ---------------------------------------------------------------------------
+test("nominee rule runs when the registry says 'Wyoming', not only 'WY'", () => {
+  const run = (o) => Object.fromEntries(evaluateCorepayRules({ negative: { configured: true, entries: 1, hits: [] }, ...o }).map((r) => [r.id, r]));
+  const live = run({ application: null, entity: { legal_name: "Travel Fares LLC", jurisdiction: "Wyoming", officers: [], registered_address: "30 N Gould St #47732, Sheridan, WY 82801 USA" }, agentAddresses: [{ address: "30 N Gould St, Sheridan WY", region: "WY" }] });
+  assert.equal(live.nominee_director.status, "review");
+  assert.match(live.nominee_director.message, /registered-agent address/);
+  assert.match(live.nominee_director.message, /no owner, manager or director is named/);
+  assert.ok(run({ application: null, entity: { jurisdiction: "us_wy" } }).nominee_director);
+  assert.ok(run({ application: normalizeApplication({ legal_name: "X LLC", entity_state: "Delaware" }) }).nominee_director);
+  assert.ok(run({ application: null, agentAddresses: [{ address: "8 The Green, Dover DE", region: "DE" }] }).nominee_director, "a US registered-agent address alone makes it a US file");
+  assert.equal(run({ application: null, entity: { jurisdiction: "Cyprus" } }).nominee_director, undefined);
+});
+
+test("a trade-name filing does not verify the entity or date it", () => {
+  const citations = [{ url: "https://sos.wyo.example/tradenames", title: "STATE OF WYOMING" }];
+  const e = mergeEntity({ registry: null, citations, application: null, claude: { found: true, legal_name: "Travel Fares LLC", registry_id: "2025-001771031", jurisdiction: "Wyoming", status: "Trade name filing active (filed 2025-08-13); underlying LLC entity status not independently confirmed", formation_date: "2025-08-13", source_url: "https://sos.wyo.example/tradenames" } });
+  assert.equal(e.verified, false);
+  assert.equal(e.trade_name_only, true);
+  assert.equal(e.formation_date, null, "a filing date is not a formation date");
+  assert.equal(e.filing_date, "2025-08-13");
+  assert.match(e.note, /Only a trade-name filing/);
+  assert.equal(buildAges({ domainCreated: "2025-06-05", entityFormation: e.verified ? e.formation_date : null, now: NOW }).entity, null, "no entity age is shown from it");
+  const real = mergeEntity({ registry: null, citations, application: null, claude: { found: true, legal_name: "Travel Fares LLC", status: "Active", formation_date: "2025-05-01", source_url: "https://sos.wyo.example/tradenames" } });
+  assert.equal(real.verified, true);
+});
+
+test("screening gaps are not adverse media, and the merchant is not its own linked company", () => {
+  assert.equal(isAdverseClaim("No beneficial owners, managers or directors are publicly disclosed; Wyoming LLC statutes do not require publication"), false);
+  assert.equal(isAdverseClaim("A 'Travel Fares LLC' in California is listed as Terminated; connection unconfirmed — similar name only."), false);
+  assert.equal(isAdverseClaim("No regulatory actions or sanctions identified against the merchant"), false);
+  assert.equal(isAdverseClaim("California AG pyramid-scheme suit (2008), settled 2009"), true);
+  assert.equal(isAdverseClaim("FTC Notice of Penalty Offenses recipient (Oct 2021)"), true);
+  const screening = [
+    { subject: "Travel Fares LLC (Wyoming entity)", type: "linked_company", summary: "", findings: [
+      { claim: "No beneficial owners, managers or directors are publicly disclosed", severity: "medium", url: "", url_verified: false },
+      { claim: "A same-named California LLC is Terminated; connection unconfirmed — similar name only", severity: "medium", url: "", url_verified: false },
+    ] },
+    { subject: "Old Co", type: "linked_company", summary: "", findings: [{ claim: "State AG lawsuit over deceptive fares, settled 2023", severity: "high", url: "", url_verified: false }] },
+  ];
+  const flags = foldScreeningIntoFlags([], screening);
+  assert.deepEqual(flags.map((f) => f.subject), ["Old Co"], "only the third-party finding is adverse media");
+  const split = splitSelfScreening(screening, { domain: "travelagentforyou.com", entity: { legal_name: "Travel Fares LLC" } });
+  assert.deepEqual(split.others.map((x) => x.subject), ["Old Co"]);
+  assert.equal(split.observations.length, 1, "the ownership gap becomes a structural observation; the similar-name item is dropped");
+});
+
+test("a JavaScript-rendered site is 'could not read', never 'policies missing'", () => {
+  const site = { status: "live", content_readable: false, text_length: 52 };
+  const gates = evaluateGates({ application: null, site, mismatches: [], entity: {}, synthOk: true });
+  assert.deepEqual(gates.map((g) => [g.code, g.level]), [["SITE_UNVERIFIED", "major"]]);
+  const c = computeConfidence({ synthOk: true, site, trafficVisits: null, trafficRank: null, trafficUnranked: true, entity: { verified: false }, application: null, relevantSources: 8, principalsScreened: false, mismatches: [], negativeDbConfigured: false });
+  assert.ok(c.reasons.some((r) => /JavaScript-rendered/.test(r)));
+  assert.ok(c.score <= 55);
+  const d = markUnreadablePolicies({ terms: { found: false, state: "not_loaded", reason: "loads but has no readable text" }, faq: { found: true, state: "found", url: "x" } });
+  assert.equal(d.terms.state, "check_manually");
+  assert.equal(d.faq.state, "found");
+  const emb = embeddedText('<meta name="description" content="Book cheap flights. Call us now toll-free +1-833-709-1784"><script type="application/ld+json">{"telephone":"+1-833-709-1784","address":"30 N Gould St, Sheridan, WY"}</script><div id="root"></div><a href="tel:+18337091784">x</a>');
+  assert.deepEqual(tollFreeNumbers([emb]), ["1-833-709-1784"]);
+  assert.equal(phoneSelling(scanSignals([emb])).phone_led, true, "meta tags and structured data are still read");
+  assert.equal(matchAgentAddress(emb).length, 1);
+});
+
 // ---- end-to-end: the travelagentforyou.com scan, replayed -------------------------------
 test("e2e: travelagentforyou.com replay", async () => {
   process.env.ANTHROPIC_API_KEY = "test-key";
@@ -727,7 +792,7 @@ test("e2e: travelagentforyou.com replay", async () => {
     assert.match(rep.web_intel.similarweb_status, /SIMILARWEB_API_KEY not set/);
     assert.equal(rep.web_intel.unranked, true);
     assert.match(rep.web_intel.traffic_tier, /outside the top 1M/);
-    assert.equal(rep._meta.version, "3.2.0");
+    assert.equal(rep._meta.version, "3.2.1");
     console.log("\n--- travelagentforyou conditions ---\n" + rep.boardability.conditions.join("\n") + "\n--- drafts ---\n" + rep.boardability.draft_suggestions.join("\n") + "\n--- observations ---\n" + rep.risk_observations.map((o) => o.claim).join("\n"));
   } finally {
     server.close();

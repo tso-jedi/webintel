@@ -17,7 +17,7 @@
 //   prohibited rules that force a stop rather than a condition
 // =============================================================================
 
-export const PACK_VERSION = "3.2.0";
+export const PACK_VERSION = "3.2.1";
 
 const CLUB_WORDING = /travel (club|membership)|vacation club|timeshare|discount(ed)? travel (club|membership)|members?[- ]only|membership[- ]based travel|club membership/i;
 
@@ -276,6 +276,9 @@ export const COREPAY_RULES = {
 
 const usd = (n) => "$" + Math.round(n).toLocaleString("en-US");
 const US_HINT = /^us(_|$)|united states|\busa\b/i;
+const US_STATE_NAMES = /\b(alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|district of columbia|florida|hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|new mexico|new york|north carolina|north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|vermont|virginia|washington|west virginia|wisconsin|wyoming)\b/i;
+// "Georgia" is left out on purpose: it is also a country. A Georgia (US) file is caught by its state code or address.
+const US_ADDRESS = /\b[A-Z]{2}\s+\d{5}(-\d{4})?\b/;
 const US_STATE_CODES = new Set("AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split(" "));
 
 function historyMonths(application) {
@@ -340,13 +343,17 @@ export function evaluateCorepayRules({ application, packIds, entity, region, hqT
 
   // 5. Nominee director (US acquiring)
   const st = String(application?.entity_state || "").trim();
-  const isUS = region === "US" || US_STATE_CODES.has(st.toUpperCase()) || US_HINT.test(st) || US_HINT.test(String(application?.country || "")) || US_HINT.test(String(entity?.jurisdiction || ""));
+  const jur = String(entity?.jurisdiction || "").trim();
+  const addr = `${entity?.registered_address || ""} ${application?.address || ""}`;
+  const isUS = region === "US" || US_STATE_CODES.has(st.toUpperCase()) || US_HINT.test(st) || US_STATE_NAMES.test(st) || US_HINT.test(String(application?.country || "")) ||
+    US_HINT.test(jur) || US_STATE_NAMES.test(jur) || US_STATE_CODES.has(jur.toUpperCase()) || US_HINT.test(addr) || US_ADDRESS.test(addr) || (agentAddresses || []).some((a) => a.region && a.region !== "UK");
   if (isUS) {
     const sig = [];
     if (/nominee/i.test(String(application?.notes || ""))) sig.push("nominee mentioned in the application notes");
     for (const x of nomineeSignals || []) if (x) sig.push(String(x).slice(0, 140));
     if ((agentAddresses || []).length) sig.push(`only a registered-agent address found (${agentAddresses[0].address})`);
     if ((mismatches || []).some((m) => m.field === "principal_not_in_registry")) sig.push("declared principal is not among the registry officers");
+    if (entity?.legal_name && !(application?.principals || []).length && !(entity?.officers || []).some((o) => o && !/agent/i.test(typeof o === "string" ? o : o.name || ""))) sig.push("no owner, manager or director is named anywhere on the public record");
     const msg = "US acquiring — a nominee director who only lends a name and SSN is not acceptable";
     if (sig.length) out.push({ id: "nominee_director", label: "Nominee-director rule (US)", status: "review", message: `${msg}. Signals: ${sig.slice(0, 3).join("; ")}. Confirm the US director's real role: ownership, day-to-day involvement, signatory on the settlement account`, signals: sig });
     else out.push({ id: "nominee_director", label: "Nominee-director rule (US)", status: "pass", message: "no nominee signals found — still confirm the US director's real role at onboarding" });

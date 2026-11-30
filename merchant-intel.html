@@ -130,7 +130,7 @@
         </div>
         <p class="sub">Lead enrichment &amp; website intel · card-acceptance risk lens</p>
       </div>
-      <span class="corner">COREPAY / DISPU<br>DEAL DESK · v3.2</span>
+      <span class="corner">COREPAY / DISPU<br>DEAL DESK · v3.2.1</span>
     </div>
 
     <div class="bar">
@@ -359,7 +359,7 @@
     return card('Website check',col,String(s.status||'').replace(/_/g,' ').toUpperCase(),
       row('status',String(s.status||'').replace(/_/g,' '),1)+row('http',s.http_status!=null?String(s.http_status):'',1)+row('final url',s.final_url,1)+row('title',s.title)+
       (s.evidence?'<div class="row"><span class="k">evidence</span><span class="v" style="color:'+col+'">“'+esc(s.evidence)+'”</span></div>':'')+
-      row('platform',s.platform)+row('pages read',s.pages_scanned!=null?String(s.pages_scanned):'',1)+
+      (s.content_readable===false?'<div class="row"><span class="k">content</span><span class="v" style="color:var(--red)">Not readable — JavaScript-rendered. Check the site in a browser.</span></div>':'')+row('platform',s.platform)+row('pages read',s.pages_scanned!=null?String(s.pages_scanned):'',1)+
       (s.redirect_off_domain?'<div class="row"><span class="k">redirect</span><span class="v" style="color:var(--amber)">Redirects to another domain</span></div>':'')+
       (ph.phone_led?'<div class="row"><span class="k">phone sales</span><span class="v" style="color:var(--amber)">Phone-led selling'+((ph.toll_free_numbers||[]).length?' · toll-free '+esc(ph.toll_free_numbers.join(', ')):'')+'</span></div>':'')+
       ((s.operators||[]).length?row('operator',s.operators.join(' · ')):'')+
@@ -372,7 +372,7 @@
     const ok=!!e.verified; const col=ok?'var(--green)':'var(--amber)';
     const officers=(e.officers||[]).map(o=> typeof o==='string'?o:[o.name,o.position].filter(Boolean).join(' · '));
     return card('Legal entity',col,ok?'VERIFIED':'NOT VERIFIED',
-      row('legal name',e.legal_name)+row('registry id',e.registry_id,1)+row('jurisdiction',e.jurisdiction,1)+row('status',e.status)+row('formed',e.formation_date,1)+
+      row('legal name',e.legal_name)+row('registry id',e.registry_id,1)+row('jurisdiction',e.jurisdiction,1)+row('status',e.status)+row('formed',e.formation_date,1)+row('filing date',e.filing_date,1)+
       (r.ages&&r.ages.entity?row('entity age',r.ages.entity.label+' as of '+r.ages.as_of+(r.ages.entity.under_6_months?' — under 6 months':''),1):'')+row('reg. address',e.registered_address)+
       (e.registered_address_type&&e.registered_address_type!=='unknown'?'<div class="row"><span class="k">address type</span><span class="v" style="color:'+(e.registered_address_type==='residential'||e.registered_address_type==='virtual_office'||e.registered_address_type==='registered_agent'?'var(--amber)':'var(--ink)')+'">'+esc(e.registered_address_type.replace(/_/g,' '))+'</span></div>':'')+
       row('source',e.source)+

@@ -41,6 +41,7 @@ import {
   ageInfo, buildAges, scrubAgeClaims, scrubAgeProse, ageObservations, hunterSocial, socialFromLinks, mergeSocial,
   policyCandidates, judgePolicyPage, fillPolicyFromSections, tollFreeNumbers, phoneSelling, extractOperators,
   matchAgentAddress, cleanRelatedBrands, similarwebReason, rankTier, parseNegativeDb, matchNegativeDb,
+  splitSelfScreening, embeddedText, markUnreadablePolicies, READABLE_MIN_CHARS,
 } from "./checks.js";
 import fs from "node:fs";
 import { PACK_VERSION, detectPacks, isStartupFile, buildVerticalRequirements, checkProhibited, settleTravelMcc, evaluateCorepayRules } from "./verticals.js";
@@ -309,6 +310,9 @@ async function siteCheck(domain) {
     if (!alt.error) page = alt;
   }
   const site = classifySite({ inputDomain: domain, ...page });
+  // A page that answers 200 with almost no text is rendered in the browser by
+  // JavaScript. Nothing was read, so nothing may be reported as "missing".
+  site.content_readable = !(site.status === "live" && (site.text_length || 0) < READABLE_MIN_CHARS);
   const texts = [];
   const excerpts = [];
   const followed = [];
@@ -322,6 +326,7 @@ async function siteCheck(domain) {
     const homeText = `${htmlTitle(page.html)} ${htmlToText(page.html)}`;
     texts.push(homeText);
     excerpts.push(homeText.slice(0, 2500));
+    if (!site.content_readable) { const emb = embeddedText(page.html); if (emb) { texts.push(emb); excerpts.push(`[meta tags / structured data] ${emb.slice(0, 1200)}`); } }
     platform = detectPlatform(page.html);
     if (site.status === "live") {
       const targets = pickFollowLinks(links, domain, 4);
@@ -337,7 +342,7 @@ async function siteCheck(domain) {
           followed.push(targets[i]);
         }
       });
-      policy_detail = pol.detail;
+      policy_detail = site.content_readable ? pol.detail : markUnreadablePolicies(pol.detail);
       for (const [k, t] of Object.entries(pol.texts)) { texts.push(t); excerpts.push(`[${k} policy] ${t.slice(0, 400)}`); }
       // `policies` keeps its v3 shape (url or null) but is now only set when the page loaded.
       policies = Object.fromEntries(Object.entries(policy_detail).map(([k, v]) => [k, v.found ? v.url : null]));
@@ -543,6 +548,8 @@ const SYSTEM = [
   "14. Sister brands: look for other brands or websites run by the same owner, legal entity, phone number or address (site_check gives you the phone numbers, operator statements and outbound links found on the site). Report each in related_brands with the basis, a one-line evidence statement and the exact source URL. Do not guess from a similar name.",
   "15. nominee_signals: for a US entity, list concrete observations suggesting the named US director or manager is only nominal (operators evidently based abroad with a single US officer who has no footprint in the business, an officer who fronts many unrelated companies). Empty array when there is nothing concrete.",
   "16. Addresses: give the registered address in entity_verification.registered_address and the operating address in company_fill.business_address when you find them, exactly as published.",
+  "17. Entity record: a trade-name, DBA or fictitious-name filing is not the entity's own record. If that is all you found, say so in entity_verification.status (start it with 'Trade name filing only'), leave formation_date empty, and do not describe the entity as newly formed on the strength of the filing date. Do not put the merchant's own legal entity in principal_screening; that list is for people and for OTHER companies.",
+  "18. If site_check says content_readable is false, the tool could not read the site (JavaScript-rendered). Report what you can see through web_search, including any phone numbers and policy pages, and say plainly which of it you verified yourself.",
   "Respond with ONLY valid JSON, no markdown, no fences. Keep arrays to 3-6 short items. Schema: " + SCHEMA,
 ].join("\n");
 
@@ -554,7 +561,7 @@ async function synthesize({ query, region, domain, vendor, di, application, sc, 
     dns: di?.dns ? { provider: nsProvider(di.dns.ns), email: mxProvider(di.dns.mx) } : null,
     site_check: {
       status: sc.site.status, http_status: sc.site.http_status, final_url: sc.site.final_url, title: sc.site.title,
-      evidence: sc.site.evidence, platform: sc.site.platform, signals: sc.signals,
+      evidence: sc.site.evidence, platform: sc.site.platform, signals: sc.signals, content_readable: sc.site.content_readable,
       policy_pages: Object.fromEntries(Object.entries(sc.site.policy_detail || {}).map(([k, v]) => [k, v.found ? `found: ${v.url}` : `${v.state === "check_manually" ? "could not be verified" : "NOT found"} (${v.reason})`])),
       phone: sc.site.phone, operator_statements: sc.site.operators, social_links_on_site: sc.social,
       outbound_domains: [...new Set((sc.links || []).map((l) => cleanDomain(l.href)).filter((d) => d && d !== domain && !d.endsWith("." + domain)))].slice(0, 25),
@@ -664,8 +671,11 @@ app.post("/api/enrich", requireToken, async (req, res) => {
 
     // adverse vs structural, screening
     const { flags, structural, dropped } = filterFlags(synth?.adverse_media?.flags, citations);
-    const principal_screening = cleanScreening(synth?.principal_screening, citations);
-    const allFlags = foldScreeningIntoFlags(flags, principal_screening);
+    const screenedAll = cleanScreening(synth?.principal_screening, citations);
+    // The merchant's own entity is not a linked company: keep it out of the screening card.
+    const selfSplit = splitSelfScreening(screenedAll, { domain, application, entity });
+    const principal_screening = selfSplit.others;
+    const allFlags = foldScreeningIntoFlags(flags, screenedAll);
     const related_brands = cleanRelatedBrands(synth?.related_brands, { citations, siteLinks: sc.links, domain });
 
     // Name-collision filter, with one exemption: a citation that evidenced the
@@ -725,7 +735,9 @@ app.post("/api/enrich", requireToken, async (req, res) => {
       ...(related_brands.length ? [det(`${related_brands.length} sister brand${related_brands.length > 1 ? "s" : ""} linked by owner, address or phone number (${related_brands.map((b) => b.domain || b.name).slice(0, 4).join(", ")}) — underwrite as a group and ask for processing history on each`)] : []),
       ...(!application?.monthly_volume && traffic.unranked ? [det("No measurable web traffic (not in the top 1M sites) — any volume claim will need another explanation: phone sales, affiliates or other domains", "low")] : []),
     ];
-    const risk_observations = [...ownObservations, ...structural];
+    if (sc.site.content_readable === false) ownObservations.unshift(det(`Website is JavaScript-rendered: only ${sc.site.text_length} characters of text could be read. Policies, pricing, checkout and phone-led selling were not reviewed — open the site in a browser`, "high"));
+    const seenObs = new Set();
+    const risk_observations = [...ownObservations, ...structural, ...selfSplit.observations].filter((o) => { const k = String(o.claim).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 70); return seenObs.has(k) ? false : seenObs.add(k); });
 
     const regDate = ages.domain?.date || null;
     const entityLine = entity?.verified

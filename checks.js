@@ -11,7 +11,7 @@
 // Unit tests: checks.test.js  (npm test)
 // =============================================================================
 
-export const VERSION = "3.2.0";
+export const VERSION = "3.2.1";
 
 // ---- generic helpers --------------------------------------------------------
 export const norm = (s) =>
@@ -481,6 +481,9 @@ export function foldScreeningIntoFlags(flags, screening) {
   for (const s of screening) {
     for (const f of s.findings) {
       if (f.severity === "low") continue;
+      // Only something a third party said or did is adverse media. "No owners
+      // are published" or "could not be confirmed" is a gap, not a finding.
+      if (!isAdverseClaim(f.claim)) continue;
       const claim = `[${s.subject}] ${f.claim}`;
       const k = norm(claim).slice(0, 60);
       if (seen.has(k)) continue;
@@ -498,18 +501,23 @@ export function mergeEntity({ registry, claude, citations, application }) {
   const c = claude || {};
   const grounded = !!(c.found && c.source_url && cited.has(normUrl(c.source_url)));
   const nameOk = !application?.legal_name || (c.legal_name && coreName(c.legal_name) === coreName(application.legal_name));
+  // A trade-name / DBA filing names the entity but is not the entity's own record:
+  // it proves neither formation date nor good standing.
+  const tradeNameOnly = TRADE_NAME_RE.test(`${c.status || ""} ${c.registry_id_type || ""}`);
   return {
-    verified: grounded && nameOk,
+    verified: grounded && nameOk && !tradeNameOnly,
+    trade_name_only: tradeNameOnly,
     source: grounded ? "Claude+web (registry record)" : registry?.source || null,
     legal_name: c.legal_name || null,
     registry_id: c.registry_id || null,
     jurisdiction: c.jurisdiction || null,
     status: c.status || null,
-    formation_date: c.formation_date || null,
+    formation_date: tradeNameOnly ? null : c.formation_date || null,
+    filing_date: tradeNameOnly ? c.formation_date || null : null,
     officers: Array.isArray(c.officers) ? c.officers : [],
     registered_address_type: c.registered_address_type || "unknown",
     source_url: grounded ? c.source_url : "",
-    note: !c.found ? "No registry record found" : !grounded ? "Registry claim not backed by a cited source" : !nameOk ? "Registry name does not match declared legal name" : null,
+    note: tradeNameOnly ? "Only a trade-name filing was found — the entity's own registry record (formation date, standing, managers) is not confirmed" : !c.found ? "No registry record found" : !grounded ? "Registry claim not backed by a cited source" : !nameOk ? "Registry name does not match declared legal name" : null,
     registry_error: registry?.error || null,
   };
 }
@@ -634,6 +642,8 @@ export function evaluateGates({ application, site, mismatches, entity, synthOk, 
     g.push({ code: "SITE_NOT_LIVE", level: "blocking", message: `Website not live (${site.status.replace(/_/g, " ")}) — hold until the processing URL is live with product, pricing, checkout and policies reviewable` });
   } else if (site?.status === "blocked") {
     g.push({ code: "SITE_UNVERIFIED", level: "major", message: "Website blocks automated review — manual browser check required before underwriting" });
+  } else if (site?.content_readable === false) {
+    g.push({ code: "SITE_UNVERIFIED", level: "major", message: "Website content could not be read (JavaScript-rendered) — policies, pricing, checkout and phone numbers were NOT reviewed; manual browser check required before underwriting" });
   }
   const high = (mismatches || []).filter((x) => x.severity === "high" && x.field !== "website_status");
   if (high.length) {
@@ -859,6 +869,7 @@ export function computeConfidence({ synthOk, site, trafficVisits, trafficRank, t
   if (!site || site.status === "unreachable") dock(15, "Website could not be fetched");
   else if (GATING_STATUSES.has(site.status)) dock(20, `Website not live (${site.status.replace(/_/g, " ")}) — product, pricing and policies unreviewed`);
   else if (site.status === "blocked") dock(15, "Website blocks automated review");
+  else if (site.content_readable === false) dock(15, "Website is JavaScript-rendered — its content, policies and phone numbers were not read");
   if (trafficVisits == null && trafficRank == null) dock(trafficUnranked ? 5 : 10, trafficUnranked ? "No visit data — domain is outside the top 1M sites" : "No traffic data from any source");
   if (negativeDbConfigured === false) dock(5, "Negative database not connected — declined-merchant check not run");
   if (!entity?.verified) dock(application?.legal_name ? 15 : 10, application?.legal_name ? "Declared legal entity not verified" : "No legal entity identified");
@@ -1316,4 +1327,58 @@ export function matchNegativeDb(entries, { domain, application, entity, relatedB
     if (on) hits.push({ name: e.name || e.aliases[0] || e.domains[0], matched_on: on, reason: e.reason, date: e.date });
   }
   return hits;
+}
+
+
+// =============================================================================
+// v3.2.1 — from the first live travelagentforyou.com scan on v3.2
+// =============================================================================
+const TRADE_NAME_RE = /trade[- ]?name|fictitious (business )?name|\bdba (filing|registration)\b|assumed name/i;
+const ADVERSE_RE = /lawsuit|\bsued\b|\bsuit\b|settle(d|ment)|enforcement action|\bftc\b|\bsec\b|attorney general|\bfraud|\bscam|complaints?\b|\bfined?\b|penalt|sanction|convict|indict|\bcharged\b|bankrupt|match list|\btmf\b|pyramid|ponzi|cease[- ]and[- ]desist|injunction|warning letter|consent (order|decree)|class action|revoked|\bbanned\b|chargeback (monitoring|program)|data breach|money laundering/i;
+const NOT_ADVERSE_RE = /^no (regulatory|enforcement|adverse|sanction|lawsuit|complaint)|\bno (regulatory actions?|enforcement|adverse (media|findings?)|sanctions|lawsuits?|complaints?)\b[^.]{0,60}(found|identified|located)|similar name only|cannot be (confirmed|linked)|unconfirmed/i;
+/** True only for something a third party reported or did. */
+export const isAdverseClaim = (claim) => ADVERSE_RE.test(String(claim || "")) && !NOT_ADVERSE_RE.test(String(claim || ""));
+
+/**
+ * The merchant's own entity is not a "linked company". Split it out of the
+ * screening list; its non-adverse findings become structural observations.
+ */
+export function splitSelfScreening(list, { domain, application, entity } = {}) {
+  const self = new Set([application?.legal_name, application?.dba, entity?.legal_name].map((n) => coreName(String(n || "").replace(/\([^)]*\)/g, ""))).filter((n) => n.length >= 3));
+  if (domain) { self.add(norm(domain)); self.add(norm(domain.split(".")[0])); }
+  const others = [];
+  const observations = [];
+  for (const x of list || []) {
+    const n = coreName(String(x.subject || "").replace(/\([^)]*\)/g, ""));
+    if (!self.has(n) && !self.has(norm(x.subject))) { others.push(x); continue; }
+    for (const f of x.findings || []) {
+      if (isAdverseClaim(f.claim) || /similar name only/i.test(f.claim)) continue; // adverse ones are folded into flags elsewhere
+      observations.push({ claim: f.claim, url: f.url, subject: x.subject, match_basis: "legal_name", severity: f.severity, url_verified: f.url_verified });
+    }
+  }
+  return { others, self: (list || []).filter((x) => !others.includes(x)), observations };
+}
+
+/** Text a JavaScript-rendered page still carries in its raw HTML: meta tags and JSON-LD. */
+export function embeddedText(html) {
+  const h = String(html || "").slice(0, 1500000);
+  const out = [];
+  let m;
+  const meta = /<meta\b[^>]*\bcontent\s*=\s*["']([^"']{3,400})["'][^>]*>/gi;
+  while ((m = meta.exec(h)) && out.length < 40) out.push(m[1]);
+  const ld = /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  while ((m = ld.exec(h)) && out.length < 60) out.push(m[1].replace(/[{}\[\]"\\]/g, " ").slice(0, 4000));
+  const tel = /href\s*=\s*["']tel:([^"']{7,20})["']/gi;
+  while ((m = tel.exec(h)) && out.length < 70) out.push(`phone ${m[1]}`);
+  return out.join(" . ").replace(/\s+/g, " ").slice(0, 20000);
+}
+
+/** Homepage answered 200 but carried almost no text: nothing below it can be trusted as "absent". */
+export const READABLE_MIN_CHARS = 400;
+export function markUnreadablePolicies(detail) {
+  const out = {};
+  for (const [k, v] of Object.entries(detail || {})) {
+    out[k] = v.found ? v : { ...v, state: "check_manually", reason: "site is JavaScript-rendered — this page could not be read; check it in a browser" };
+  }
+  return out;
 }
